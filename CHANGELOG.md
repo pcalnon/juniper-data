@@ -635,6 +635,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `docs/ci_cd/CICD_REFERENCE.md` say so. The step is unchanged and still cannot fail
     (`fail_ci_if_error: false`).
 
+- **The service starts with a Sentry DSN set: `juniper-observability>=0.4.3`, `sentry-sdk[fastapi]>=2.35.0,<4`, and
+  a test that starts the app on the real SDK** (R15 of juniper-ml's R-OBS-SC-2 follow-ups,
+  `notes/JUNIPER_2026-11-23_JUNIPER-ECOSYSTEM_R-OBS-SC-2-FOLLOW-UPS-REMAINING-TASKS.md`).
+  - **The defect.** `requirements.lock` pinned `sentry-sdk==3.0.0` beside `juniper-observability==0.4.2`. 0.4.2's
+    `configure_sentry`, which the lifespan calls (`api/app.py:46`), passes `send_default_pii` and three more init
+    options that sentry-sdk 3.0.0 removed. So once `JUNIPER_DATA_SENTRY_DSN` was set, `sentry_sdk.init` raised
+    `TypeError: Unknown option 'send_default_pii'` and the service did not start. The image installs that lock
+    (`Dockerfile:33`). No deployment sets a DSN, so nothing failed in service.
+  - **The floors.** `juniper-observability>=0.4.3` (was `>=0.4.1`): 0.4.3 (PyPI, 2026-11-27) passes 3.x's options on
+    3.x and 0.4.2's on 2.x. `sentry-sdk[fastapi]>=2.35.0,<4` (was `>=2.0.0`): below 2.35.0, 0.4.3's
+    `configure_sentry` raises `TypeError: Unknown option 'enable_logs'`, and no 4.x has been measured. `AGENTS.md`'s
+    dependency table follows.
+  - **The lock**, regenerated with `lockfile-update.yml`'s own command (uv 0.11.8 on Python 3.14, `--upgrade`), moves
+    `juniper-observability` 0.4.2 -> 0.4.3 and `sentry-sdk` 3.0.0 -> 3.0.1. Seven pins drift with them:
+    `cachetools` 8.0.2 -> 8.0.3, `filelock` 4.3.0 -> 4.3.2, `huggingface-hub` 2.4.0 -> 2.5.0, `lxml` 6.1.3 -> 6.2.0,
+    `packaging` 26.3 -> 26.4, `platformdirs` 4.14.8 -> 4.14.9 and `uvicorn` 0.54.0 -> 0.55.0.
+  - **The test.** `juniper_data/tests/unit/test_sentry_real_init.py` starts the app (`create_app` and its lifespan)
+    with a DSN set, once with `send_pii` off and once on, and checks the client the lifespan left. It runs in a child
+    interpreter, because the SDK's FastAPI and Starlette integrations patch those classes for the whole process. The
+    SEC-10 tests in `test_phase1d_security.py` replace `sentry_sdk` with a stand-in that juniper-observability reads
+    as 2.x, so they pass on every pair. Measured before the floors moved: the new test fails both cases on
+    observability 0.4.2 with sentry-sdk 3.0.0 (`send_default_pii`) and on 0.4.3 with 2.34.1 (`enable_logs`), and
+    passes on 0.4.3 with 3.0.1 and with 2.54.0.
+
 ### Security
 
 - **The image picks up R-OBS-SC-2's two security patches.** `requirements.lock` moves

@@ -99,7 +99,12 @@ api = [
     # notes/BUILD_PROVENANCE_DESIGN_2026-06-14.md). 0.4.1 (2026-10-10) is
     # the security patch: ``configure_sentry``, which ``api/app.py`` calls,
     # no longer sends frame-local variables, which could hold the real key.
-    "juniper-observability>=0.4.1",
+    # 0.4.3 (PyPI, 2026-11-27) makes ``configure_sentry`` work on sentry-sdk
+    # 3.x as well as 2.x: 3.0.0 removed ``send_default_pii`` and three more
+    # init options, so 0.4.2 raises ``TypeError`` there at startup when a DSN
+    # is set, and the lock resolves 3.x (R15 of juniper-ml's R-OBS-SC-2
+    # follow-ups).
+    "juniper-observability>=0.4.3",
     # SEC-F01 / HO-2 (per-service adoption wave): boot-time auth-posture
     # self-check. The API lifespan calls enforce_auth_posture with the
     # resolved api_keys beside the startup banner, so an empty/blank
@@ -139,7 +144,10 @@ test = [
 ]
 observability = [
     "prometheus-client>=0.20.0",
-    "sentry-sdk[fastapi]>=2.0.0",
+    # The range juniper-observability 0.4.3's ``configure_sentry`` supports:
+    # below 2.35.0 it raises ``TypeError: Unknown option 'enable_logs'`` at
+    # startup when a DSN is set, and no 4.x has been measured.
+    "sentry-sdk[fastapi]>=2.35.0,<4",
 ]
 dev = [
     "ruff>=0.9.0",
