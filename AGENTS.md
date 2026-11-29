@@ -5,7 +5,7 @@
 **Author**: Paul Calnon
 **License**: MIT License
 **Version**: 0.17.1
-**Last Updated**: 2026-11-24
+**Last Updated**: 2026-11-29
 
 ---
 
@@ -174,7 +174,7 @@ Naming conventions, layer-scoped constants, formatting rules and docstring style
 | Library | Purpose |
 |---------|---------|
 | `prometheus-client>=0.20.0` | Prometheus metrics exposition |
-| `sentry-sdk[fastapi]>=2.0.0` | Error tracking and monitoring |
+| `sentry-sdk[fastapi]>=2.35.0,<4` | Error tracking and monitoring |
 
 ### Development Dependencies (Optional: `pip install -e ".[dev]"`)
 
