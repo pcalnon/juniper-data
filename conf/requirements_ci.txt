@@ -156,7 +156,7 @@ rich==15.0.0
 ruff==0.17.6
 sarif-om==1.0.4
 SecretStorage==3.5.0
-sentry-sdk==2.75.0
+sentry-sdk==3.0.1
 setuptools==84.2.1
 six==1.17.0
 sortedcontainers==2.4.0
