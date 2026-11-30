@@ -53,11 +53,11 @@ h11==0.16.0
     #   uvicorn
 hf-xet==1.8.0
     # via huggingface-hub
-httpcore2==2.16.2
+httpcore2==2.17.0
     # via httpx2
 httptools==0.9.0
     # via uvicorn
-httpx2==2.16.2
+httpx2==2.17.0
     # via huggingface-hub
 huggingface-hub==2.5.0
     # via datasets
@@ -89,7 +89,7 @@ packaging==26.4
     # via
     #   datasets
     #   huggingface-hub
-pandas==3.1.1
+pandas==3.1.2
     # via
     #   juniper-data (pyproject.toml)
     #   datasets
