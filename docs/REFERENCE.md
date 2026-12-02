@@ -1,8 +1,8 @@
 # Juniper Data Reference
 
-**Version:** 0.4.13
+**Version:** 0.4.14
 **Status:** Active
-**Last Updated:** November 26, 2026
+**Last Updated:** November 30, 2026
 **Project:** Juniper Data - Dataset Generation Service
 
 ---
@@ -19,6 +19,7 @@
 - [Postgres Model-Derived Schema](#postgres-model-derived-schema)
 - [Command Reference](#command-reference)
 - [Test Reference](#test-reference)
+- [Running Tests Locally](#running-tests-locally)
 - [Code Quality Tools](#code-quality-tools)
 - [Project Structure](#project-structure)
 - [Dependencies](#dependencies)
@@ -579,6 +580,9 @@ python -m juniper_data --host 0.0.0.0 --port 8101 --log-level DEBUG --storage-pa
 ### Test Commands
 
 ```bash
+# CI's test jobs, as CI runs them, coverage gates included (see Running Tests Locally)
+python3 util/run_tests.py
+
 # Run all tests
 pytest
 
@@ -696,6 +700,70 @@ uv pip compile pyproject.toml --extra api --extra observability --extra mnist --
 - **Branch coverage:** Enabled
 - **Source:** `juniper_data` package (tests excluded)
 - **Report formats:** Terminal (term-missing) + HTML
+
+---
+
+## Running Tests Locally
+
+`util/run_tests.py` runs any subset of this repo's tests with the commands CI runs. It reads them from the workflows on every run, so it cannot drift from CI. It installs nothing: install the `[test]` extra (`pip install -e ".[test]"`, or `".[all]"`, which CI installs and which pulls `[test]`) into the environment you run it with. The extra carries `juniper-ci-tools>=0.10.1,<0.12.0`, which is both the runner's engine and the per-file gate; without an engine in that range the script prints the `pip install` that adds one and exits `3`. 0.10.0 is refused too: it cannot read `slow-tests`' exit-code capture.
+
+```bash
+python3 util/run_tests.py                       # what a pull request gates on: unit-tests and integration-tests
+python3 util/run_tests.py unit                  # the unit tests, then the coverage floor and the per-file gate
+python3 util/run_tests.py split -- -x -vv       # juniper_data/tests/unit/test_split.py alone (gates off); after -- goes to pytest
+python3 util/run_tests.py --changed             # the lanes and test files the branch touches (vs origin/main)
+python3 util/run_tests.py --failed              # the failures of the last run, again
+python3 util/run_tests.py --help                # every selector, option and exit code
+```
+
+**Lanes.** Each lane is a workflow job that runs pytest, named by its job id:
+
+| Selector | What it runs |
+|---|---|
+| `unit-tests` (`unit`) | `ci.yml`'s unit tests: `pytest -m "unit and not slow" juniper_data/tests/unit` with coverage, then `coverage report --fail-under=${COVERAGE_FAIL_UNDER}` (80, from the workflow's `env:`) and `juniper-coverage-gap-map --enforce`. `juniper_data/tests/unit` names it too |
+| `integration-tests` (`integration`) | `ci.yml`'s `pytest -m "integration and not slow" juniper_data/tests/integration`. `juniper_data/tests/integration` names it too |
+| `security` | optional: the `Security Scans` job's test step, `juniper_data/tests/unit/test_gitleaks_config.py` with `GITLEAKS_PARITY_REQUIRED=1`, which makes its skip a failure. Needs the gitleaks binary on `PATH`, or named by `GITLEAKS_BIN`. The job's Gitleaks scan, Bandit and pip-audit are left out: they run no test |
+| `slow-tests` (`slow`) | optional: `ci.yml`'s `Slow Tests`, `pytest -m slow`. CI runs it only on its schedule and by hand (the job's `if:`), so the runner leaves it out of `all` by itself. Exit 5 (no test selected) fails it, as in CI. Its MNIST test downloads from the Hugging Face Hub |
+| `slow-or-integration-tests` (`slow-or-integration`) | optional: `scheduled-tests.yml`'s nightly `-m "slow or integration or performance"` run, which CI never runs on a pull request |
+| `all` (the default) | `unit-tests` and `integration-tests`: every lane a pull request gates on that the `[test]` extra can run |
+| `optional` | `security`, `slow-tests` and `slow-or-integration-tests`; each runs only when named |
+| `unittest` | every suite a workflow runs with `python3 -m unittest`: none today, as every test here is pytest's |
+
+A test file under `juniper_data/tests/unit` or `juniper_data/tests/integration` can be named by path, file name or stem (`juniper_data/tests/unit/test_split.py`, `test_split.py`, `test_split`, `split`), by a glob (`'*equities*'`), or narrowed to a class or test (`juniper_data/tests/unit/test_split.py::TestSplitData`, or `juniper_data.tests.unit.test_split.TestSplitData`). The lane that runs its directory then runs pytest on it alone, with the coverage gates off. A file under `juniper_data/tests/performance` cannot be named: no lane runs that directory, and `slow-or-integration-tests` reaches its benchmarks by their `performance` marker.
+
+**How a lane is read.** A job's steps that run pytest, `coverage report` or a command given `--coverage-json` are its commands. `--list` names every other step as left out, and a left-out step that runs a test is refused instead, so no test is dropped unseen. The runner expands `${{ env.NAME }}`, `$NAME` and `${NAME}` from the workflow's, the job's and the step's `env:` blocks, runs each step with those variables set, and reads both rc-capture idioms: `set +e`, the command, `rc=$?`, `if [ "$rc" = "5" ]; then exit 0; fi`, `exit "$rc"` (exit 5 passes), and `slow-tests`' `rc=0`, the command `|| rc=$?`, an `if` block that only reports, `exit "${rc}"` (the command's own exit code stands). A command it still cannot run without a shell is a usage error that names the step: teach the runner that shape in the same change.
+
+**How it runs.** Every selected job runs (CI stops at the first failure), each step in its own process group with stdin from /dev/null, `-j auto` jobs at a time. A job that fails alongside others is re-run alone, and passes as `RERUN-PASS` if it then passes. Each child gets `PYTHONPATH` set to this checkout, so a lane tests this checkout's code: the preflight refuses a lane whose package would import from somewhere else, and names any missing requirement with the `pip install` that adds it (the lane still runs). `TMPDIR` is never the system temp directory, `DISPLAY` and `WAYLAND_DISPLAY` are removed, and the D-Bus session address points nowhere. The coverage data, every `--cov-report` file and the `--junitxml` report go to the run directory, never into the checkout's `reports/`, where CI writes them.
+
+| Option | Effect |
+|---|---|
+| `-k EXPR` | only tests whose name matches (pytest `-k` / unittest `-k`; repeatable). Turns the coverage gates off |
+| `--changed`, `--base REF` | add what the branch touches, against the merge base with `--base` (default `origin/main`): each gating lane whose workflow, installed package, `pyproject.toml` or test directory a changed file is in, else the test files that name a changed file |
+| `--failed`, `--lf` | add the jobs that failed or timed out in the last recorded run of this checkout |
+| `-l`, `--list` | list what the selectors select, the steps left out and why a lane is optional, and exit |
+| `-j N`, `--jobs N` | jobs at once (`auto`: half the CPUs, at most 8). `-j 1` runs them in order |
+| `-x`, `--fail-fast` | start nothing new after the first failure |
+| `--timeout SECONDS` | per step (default 900; `0`: none); the step's process group is killed when it expires |
+| `--no-rerun` | do not re-run a failed job alone |
+| `--no-coverage` | run pytest without coverage and skip the coverage gates |
+| `--python PATH` | the interpreter for every command (default: the one running the script), for example `"$VIRTUAL_ENV/bin/python"` |
+| `-n`, `--dry-run` | print the environment, the preflight and every command; run and write nothing |
+| `--clean-env` | also remove `CLAUDE*`, `JUNIPER_*` and `WTC_*` variables from the children, as on a CI runner |
+| `--tmpdir DIR` | the children's `TMPDIR` (default: the inherited one, else the primary checkout's `tmp/`) |
+| `-s`, `--stream` | show each step's output live (the default when one job is selected) |
+| `-q`, `--quiet` | print only failures and the summary |
+| `--tail N` | lines of a failing step's output to print (default 30) |
+| `--color WHEN` | `auto`, `always` or `never` |
+| `--log-dir DIR` | where run directories go |
+| `--checkout DIR` | the checkout to test (default: the one holding the script) |
+
+Arguments after `--` go to the runner of the selected jobs (`-- -x -vv` for pytest).
+
+**Records.** Each run writes one log per step, `summary.json` (schema 1) and `summary.txt` under the primary checkout's `tmp/run-tests/<checkout name>/<UTC stamp>/`, with a `latest` link, and each lane's coverage data, coverage reports and JUnit XML beside its logs. Nothing is pruned.
+
+**Exit codes.** `0` passed; `1` a job failed or timed out; `2` a usage error, or a workflow the runner cannot read; `3` nothing failed, but a lane could not run (UNAVAILABLE), or the engine is missing or outside the spec's range; `5` `-k` matched no test; `130` interrupted.
+
+`util/run_tests.py` is a thin spec over the shared engine, `juniper_ci_tools.run_tests` (juniper-ci-tools 0.10.1, whose canonical home is juniper-ml's `juniper-ci-tools/` tree). The spec declares this repo's lane strategies, the `OPT_IN` table and the `--help` text as a `RepoSpec`, and refuses an engine outside its `ENGINE_REQUIREMENT`; everything that runs is the engine's. `juniper_data/tests/unit/test_run_tests.py` pins the spec against the real workflows and this section, through the engine's public API only; it carries the `unit` marker, so the `unit-tests` job collects it with the rest of `juniper_data/tests/unit`. The engine's own suite is juniper-ml's `juniper-ci-tools/tests/test_run_tests.py`. Every job that runs pytest installs `.[all]`, which pulls `[test]`. The `[test]` extra and the two later `juniper-ci-tools` installs in such jobs (the per-file gate's, and `dependency-docs`') ask for the same range, the script's `ENGINE_REQUIREMENT`, so no later step replaces the engine a job's tests ran with. The jobs that install `juniper-ci-tools` alone, for its lints and screens (`ci.yml`'s `docs`, `sequence-safety.yml` and `main-verify.yml`), keep `>=0.9.0,<0.10.0`: no lane reads their installs, and 0.10.0 and 0.10.1 changed none of the modules they run. That range has no `run_tests`, so installing it into the environment you run the runner with removes the engine; `pip install -e ".[test]"` restores it. `util/run_coverage.bash` (`make coverage`) still reproduces `unit-tests` on its own.
 
 ---
 
@@ -928,6 +996,7 @@ juniper-data/
 | `httpx` | >= 0.24.0 | Async HTTP testing |
 | `coverage[toml]` | >= 7.0.0 | Coverage reporting |
 | `juniper-data-client` | >= 0.3.0 | Client integration tests |
+| `juniper-ci-tools` | >= 0.10.1, < 0.12.0 | `util/run_tests.py`'s engine, and CI's per-file coverage gate |
 
 ### Dev (optional: `pip install -e ".[dev]"`)
 
@@ -2567,13 +2636,13 @@ Configured in `.pre-commit-config.yaml`:
 CI enforces two gates, on each of the four required `Unit Tests + Coverage` legs (Ubuntu 3.12, 3.13 and 3.14; macOS 3.12). The informational Ubuntu 3.15 leg runs the same gates, but a failure there blocks nothing. Each leg measures one run of `pytest -m "unit and not slow" juniper_data/tests/unit --cov=juniper_data`. The source is the `juniper_data` package less `pyproject.toml`'s `[tool.coverage.run] omit` list (`*/tests/*`, `*/__pycache__/*`, `*/data/*`, `*/logs/*`), with branch coverage on.
 
 - **Aggregate, 80%.** `python -m coverage report --fail-under=${COVERAGE_FAIL_UNDER}`, with `COVERAGE_FAIL_UNDER: "80"` in the workflow's `env:` (`pyproject.toml`'s `fail_under = 80` agrees). This figure counts branches.
-- **Per file, 90%; per sub-module, 95%.** `juniper-coverage-gap-map --coverage-json reports/coverage.json --enforce`, from `juniper-ci-tools>=0.9.0,<0.10.0`. The step passes no thresholds, so the tool's defaults apply. The leg fails when any measured file's **statement** coverage is below 90%, or any sub-module's **pooled** statement coverage (its files' covered statements over their statements) is below 95%. A sub-module is a directory: `juniper_data/generators/spiral` is one, `juniper_data/api/routes` another. Branches count toward neither. On `main` at `95ce8190` (scheduled run, 2026-10-29) it gated 100 files in 23 directories and printed `Enforcing gate: PASS  (per-file statement >= 90.0%, sub-module pooled >= 95.0%)`. The report above that verdict also lists files below 90% *branch-inclusive* coverage, and that list is advisory: it named `juniper_data/core/meta.py` at 87.88% while the file's statement coverage was 48/52.
+- **Per file, 90%; per sub-module, 95%.** `juniper-coverage-gap-map --coverage-json reports/coverage.json --enforce`, from `juniper-ci-tools>=0.10.1,<0.12.0`, the `[test]` extra's range. The step passes no thresholds, so the tool's defaults apply. The leg fails when any measured file's **statement** coverage is below 90%, or any sub-module's **pooled** statement coverage (its files' covered statements over their statements) is below 95%. A sub-module is a directory: `juniper_data/generators/spiral` is one, `juniper_data/api/routes` another. Branches count toward neither. On `main` at `95ce8190` (scheduled run, 2026-10-29) it gated 100 files in 23 directories and printed `Enforcing gate: PASS  (per-file statement >= 90.0%, sub-module pooled >= 95.0%)`. The report above that verdict also lists files below 90% *branch-inclusive* coverage, and that list is advisory: it named `juniper_data/core/meta.py` at 87.88% while the file's statement coverage was 48/52.
 
-No CI job runs `scripts/check_module_coverage.py`: the per-file gate replaced it (per-file rollout C-5). It is the **pre-push** hook (`coverage-check` in `.pre-commit-config.yaml`). It fails the push when aggregate coverage is below `COVERAGE_FAIL_UNDER` (default 80) or a test file is measured (`/tests/` in the path is `ERROR` and exit 1). A module below 85% is printed as `WARN` and does not fail it. Both comparisons are `<`, so 80.0 aggregate and 85.0 on a module are passes. The success line depends on the warnings. With none, it prints `PASS: All N modules >= 85.0%, aggregate >= 80.0%`. With warnings and an aggregate at or above 80, it prints `PASS: aggregate >= 80.0%; K of N modules below 85.0% (warned above, not enforced)` and does not print `PASS: All`. An aggregate miss prints `FAIL: Aggregate coverage` and no `PASS` line, even when modules were also warned. `make coverage` (`bash util/run_coverage.bash`) runs CI's unit-lane pytest, the aggregate gate, that script, and then the per-file gate, so the advisory listing still prints when the per-file gate fails. It needs `juniper-ci-tools` installed, and without `juniper-coverage-gap-map` on `PATH` it exits 2 before the tests (from 2026-11-01; before then it skipped the per-file gate). To run the per-file gate on its own:
+No CI job runs `scripts/check_module_coverage.py`: the per-file gate replaced it (per-file rollout C-5). It is the **pre-push** hook (`coverage-check` in `.pre-commit-config.yaml`). It fails the push when aggregate coverage is below `COVERAGE_FAIL_UNDER` (default 80) or a test file is measured (`/tests/` in the path is `ERROR` and exit 1). A module below 85% is printed as `WARN` and does not fail it. Both comparisons are `<`, so 80.0 aggregate and 85.0 on a module are passes. The success line depends on the warnings. With none, it prints `PASS: All N modules >= 85.0%, aggregate >= 80.0%`. With warnings and an aggregate at or above 80, it prints `PASS: aggregate >= 80.0%; K of N modules below 85.0% (warned above, not enforced)` and does not print `PASS: All`. An aggregate miss prints `FAIL: Aggregate coverage` and no `PASS` line, even when modules were also warned. `make coverage` (`bash util/run_coverage.bash`) runs CI's unit-lane pytest, the aggregate gate, that script, and then the per-file gate, so the advisory listing still prints when the per-file gate fails. It needs `juniper-ci-tools` installed (the `[test]` extra installs it), and without `juniper-coverage-gap-map` on `PATH` it exits 2 before the tests (from 2026-11-01; before then it skipped the per-file gate). To run the per-file gate on its own:
 
 ```bash
 python -m pytest -m "unit and not slow" juniper_data/tests/unit --cov=juniper_data --cov-report=json:reports/coverage.json
-pip install "juniper-ci-tools>=0.9.0,<0.10.0"
+pip install "juniper-ci-tools>=0.10.1,<0.12.0"
 juniper-coverage-gap-map --coverage-json reports/coverage.json --enforce
 ```
 
@@ -2719,6 +2788,6 @@ git worktree prune
 
 ---
 
-**Last Updated:** November 26, 2026
-**Version:** 0.4.13
+**Last Updated:** November 30, 2026
+**Version:** 0.4.14
 **Maintainer:** Paul Calnon

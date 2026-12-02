@@ -141,6 +141,13 @@ test = [
     # See juniper-cascor-worker PR #74 for the diagnostic detour that
     # motivated declaring this in both places.
     "PyYAML>=6.0",
+    # util/run_tests.py, the local test runner, is a thin spec over juniper_ci_tools.run_tests,
+    # and juniper_data/tests/unit/test_run_tests.py loads it. Every job that runs pytest installs
+    # .[all], which pulls this extra, so each gets the engine. The floor is 0.10.1, the first
+    # engine that reads slow-tests' exit-code capture; the ceiling admits 0.11.x. The range is
+    # util/run_tests.py's ENGINE_REQUIREMENT, and ci.yml's later juniper-ci-tools installs ask
+    # for the same one (test_run_tests.py checks both).
+    "juniper-ci-tools>=0.10.1,<0.12.0",
 ]
 observability = [
     "prometheus-client>=0.20.0",

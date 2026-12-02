@@ -112,6 +112,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`util/run_tests.py` runs any subset of the tests locally, with the commands CI runs.** A thin `RepoSpec` over the
+  shared engine, `juniper_ci_tools.run_tests` in juniper-ci-tools 0.10.1: step 5 of § 4.3 of juniper-ml's
+  `notes/JUNIPER_2026-11-26_JUNIPER-ECOSYSTEM_RUN-TESTS-ENGINE-EXTRACTION-PROPOSAL.md`. It reads the lanes from the
+  workflows on every run: `unit-tests` and `integration-tests` (`all`), and `security`, `slow-tests` and
+  `slow-or-integration-tests` (`optional`). `slow-tests` is optional because its `if:` runs it only on a schedule or by
+  hand; `security` is opted in, since it needs the gitleaks binary. `docs/REFERENCE.md` § Running Tests Locally
+  documents it, and `AGENTS.md` lists it in place of the coverage command, which `docs/REFERENCE.md` keeps.
+  - **The pin is `juniper-ci-tools>=0.10.1,<0.12.0`** (the Overtoad's ruling B of 2026-11-30, § 9.4 of juniper-ml's
+    `notes/JUNIPER_2026-11-29_JUNIPER-ECOSYSTEM_RUN-TESTS-ENGINE-0-11-0-DESIGN.md`): in the `[test]` extra, which
+    every job that runs pytest installs through `.[all]`, in the script's `ENGINE_REQUIREMENT`, and in `ci.yml`'s per-file
+    gate and `dependency-docs` installs, which were `>=0.9.0,<0.10.0` and would have replaced the engine with 0.9.1.
+    0.10.0 cannot read `slow-tests`' `rc=0` / `|| rc=$?` step, so the script refuses it, and an engine at 0.12.0 or later,
+    as it refuses a missing one: it names the install and exits 3. `ci.yml`'s `docs` job, `sequence-safety.yml` and
+    `main-verify.yml` keep `>=0.9.0,<0.10.0`: they install juniper-ci-tools alone, and no lane reads them.
+  - `util/run_coverage.bash` (0.2.1) names the new range when `juniper-coverage-gap-map` is missing, and
+    `test_run_coverage_gates.py` pins it. `docs/REFERENCE.md` § Coverage Gates, `docs/testing/TESTING_QUICK_START.md`
+    and the three CI/CD docs name it for the per-file gate and `dependency-docs`; each touched doc's stamp is bumped once.
+  - `juniper_data/tests/unit/test_run_tests.py` (`unit` marker, so `unit-tests` collects it) pins the spec against the
+    real workflows and the docs, through the engine's public API only.
 - **CI runs the unit tests on Python 3.15 as well, as an informational leg that blocks nothing.** Phase 1 of the
   ecosystem's Python 3.15 migration (the Overtoad's request of 2026-11-14): 3.15 results are reported, and no merge,
   commit or deployment waits on them.

@@ -4,12 +4,15 @@ CI's unit lane has two coverage gates: the aggregate ``coverage report --fail-un
 and ``juniper-coverage-gap-map --enforce`` (90% per file, 95% pooled per sub-module).
 Until juniper-data#503 the local script ran only the aggregate gate and then said so,
 so a file under 90% failed CI while ``make coverage`` stayed green. The script now
-refuses to start when ``juniper-coverage-gap-map`` is absent — the tool is not a
-project dependency — and otherwise runs the advisory module listing before the
-per-file gate, so that listing still prints when the gate fails.
+refuses to start when ``juniper-coverage-gap-map`` is absent — the tool is in
+juniper-ci-tools, which only the ``[test]`` extra installs — and otherwise runs the
+advisory module listing before the per-file gate, so that listing still prints when
+the gate fails.
 
 The tests copy the script into a temp repo and stub ``python`` and the gap-map
 binary. A copy of the command lines would go stale the moment the script was edited.
+``_PIN`` is the per-file gate's juniper-ci-tools range in ``ci.yml``, the ``[test]``
+extra's (``test_run_tests.py`` holds every such install to that one range).
 """
 
 from __future__ import annotations
@@ -26,7 +29,7 @@ pytestmark = [pytest.mark.unit]
 _REPO = Path(__file__).resolve().parents[3]
 _SCRIPT = _REPO / "util" / "run_coverage.bash"
 _WORKFLOW = _REPO / ".github" / "workflows" / "ci.yml"
-_PIN = "juniper-ci-tools>=0.9.0,<0.10.0"
+_PIN = "juniper-ci-tools>=0.10.1,<0.12.0"
 _GAPMAP = "juniper-coverage-gap-map --coverage-json reports/coverage.json --enforce"
 _PYTEST = "-m pytest -m unit and not slow juniper_data/tests/unit --cov=juniper_data --cov-report=term-missing --cov-report=json:reports/coverage.json"
 

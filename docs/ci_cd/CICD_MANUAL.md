@@ -2,9 +2,9 @@
 
 ## Comprehensive CI/CD Pipeline Guide for juniper-data
 
-**Version:** 0.4.10
+**Version:** 0.4.11
 **Status:** Active
-**Last Updated:** November 26, 2026
+**Last Updated:** November 30, 2026
 **Project:** Juniper - Dataset Generation Service
 
 ---
@@ -167,7 +167,7 @@ Captures the environment that installed this repo and uploads it. The capture is
 - **Python**: `PYTHON_TEST_VERSION` (`3.14`)
 - **Conda setup**: `conda-incubator/setup-miniconda` with `miniforge-version: latest`, `auto-activate-base: true`, and `python-version` set to `PYTHON_TEST_VERSION`. The version record is the `# vX.Y.Z` comment on that step's SHA pin.
 - **Shell**: the install and generate steps use `bash -l {0}` (a login shell). That login shell is what puts Miniforge `conda` and the activated base on `PATH`.
-- **Installed before capture**: `juniper-data-client` from `git+https://github.com/pcalnon/juniper-data-client.git@main`, then `pip install ".[all]"`, then `juniper-ci-tools>=0.9.0,<0.10.0`. The freeze is that environment, which is separate from `requirements.lock`.
+- **Installed before capture**: `juniper-data-client` from `git+https://github.com/pcalnon/juniper-data-client.git@main`, then `pip install ".[all]"`, whose `[test]` extra installs juniper-ci-tools, then `juniper-ci-tools>=0.10.1,<0.12.0`, the same range, so the freeze records the juniper-ci-tools the test jobs install. The freeze is that environment, which is separate from `requirements.lock`.
 - **Command**: `juniper-generate-dep-docs` with no arguments. In `juniper-ci-tools` 0.9.0 that console script is `juniper_ci_tools.cli:main`. This repository has no `scripts/generate_dep_docs.sh`.
 - **Pip file**: `conf/requirements_ci.txt`. The body is `python -m pip list --format=freeze` for the interpreter running the tool.
 - **Conda file**: `conf/conda_environment_ci.yaml`. The body is the `dependencies:` block of `conda env export --no-builds`: lines after `dependencies:` and before the next top-level key (`prefix:` or `variables:`). The generator does not run `conda list --explicit`.
@@ -179,7 +179,7 @@ Captures the environment that installed this repo and uploads it. The capture is
 Regenerate locally with this repo's headers, from a login shell whose base environment is active:
 
 ```bash
-pip install "juniper-ci-tools>=0.9.0,<0.10.0"
+pip install "juniper-ci-tools>=0.10.1,<0.12.0"
 juniper-generate-dep-docs \
   --pip-header PIP_DEPENDENCY_FILE_HEADER.md \
   --conda-header CONDA_DEPENDENCY_FILE_HEADER.md
