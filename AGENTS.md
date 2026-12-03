@@ -5,7 +5,7 @@
 **Author**: Paul Calnon
 **License**: MIT License
 **Version**: 0.17.1
-**Last Updated**: 2026-11-29
+**Last Updated**: 2026-11-30
 
 ---
 
@@ -81,8 +81,8 @@ pytest juniper_data/tests/integration/
 # Run performance benchmarks
 pytest juniper_data/tests/performance/ --benchmark-enable -v
 
-# Run tests with coverage (uses source_pkgs from pyproject.toml)
-pytest juniper_data/tests/ --cov=juniper_data --cov-report=html --cov-report=term-missing --cov-fail-under=80
+# CI's test jobs as CI runs them, coverage gates included: docs/REFERENCE.md § Running Tests Locally
+python3 util/run_tests.py
 
 # Run a specific test file
 pytest juniper_data/tests/unit/test_spiral_generator.py -v

@@ -2,9 +2,9 @@
 
 ## Run juniper-data CI Checks Locally in 5 Minutes
 
-**Version:** 0.4.7
+**Version:** 0.4.8
 **Status:** Active
-**Last Updated:** November 26, 2026
+**Last Updated:** November 30, 2026
 **Project:** Juniper - Dataset Generation Service
 
 ---
@@ -111,7 +111,7 @@ pytest --cov=juniper_data --cov-report=term-missing --cov-fail-under=80
 
 # 3. Check coverage the way CI does (90% per file, 95% per sub-module)
 pytest -m "unit and not slow" juniper_data/tests/unit --cov=juniper_data --cov-report=json:reports/coverage.json
-juniper-coverage-gap-map --coverage-json reports/coverage.json --enforce   # pip install "juniper-ci-tools>=0.9.0,<0.10.0"
+juniper-coverage-gap-map --coverage-json reports/coverage.json --enforce   # pip install "juniper-ci-tools>=0.10.1,<0.12.0" (the [test] extra installs it)
 
 # 4. Validate documentation links: the CI docs job's command (pip install juniper-doc-tools)
 juniper-check-doc-links --exclude templates --exclude history --exclude legacy --exclude pull_requests --exclude releases --exclude analysis --exclude fixes --exclude development --exclude CHANGELOG.md --exclude tmp --cross-repo skip
@@ -163,6 +163,6 @@ juniper-lint-agents-md-header
 
 ---
 
-**Last Updated:** November 26, 2026
-**Version:** 0.4.7
+**Last Updated:** November 30, 2026
+**Version:** 0.4.8
 **Status:** Active

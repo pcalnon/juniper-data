@@ -5,7 +5,7 @@
 # Application:   juniper_data
 # File Name:     util/run_coverage.bash
 # Author:        Paul Calnon
-# Version:       0.2.0
+# Version:       0.2.1
 #
 # License:       MIT License
 # Copyright:     Copyright (c) 2024-2026 Paul Calnon
@@ -18,8 +18,8 @@
 #    failing, then CI's per-file gate (juniper-coverage-gap-map --enforce: 90% statement
 #    coverage per file, 95% pooled per sub-module). The per-file gate reads
 #    reports/coverage.json, which the pytest run writes. It needs juniper-ci-tools,
-#    which is not a project dependency, so without that tool this stops before the
-#    tests. Use plain pytest for a subset.
+#    which only the [test] extra installs, so without that tool this stops before the
+#    tests. Use plain pytest for a subset, or util/run_tests.py for any of CI's lanes.
 #
 # Usage:
 #    bash util/run_coverage.bash                          # unit lane + both coverage gates
@@ -37,11 +37,11 @@ cd "${REPO_ROOT}"
 
 COVERAGE_FAIL_UNDER="${COVERAGE_FAIL_UNDER:-80}"
 
-# CI's per-file gate needs juniper-ci-tools, which pyproject.toml does not install: check for it
-# before the tests rather than fail after them.
+# CI's per-file gate needs juniper-ci-tools, which only the [test] extra installs: check for it
+# before the tests rather than fail after them. CI's pin is that extra's range.
 if ! command -v juniper-coverage-gap-map >/dev/null 2>&1; then
     echo "ERROR: juniper-coverage-gap-map not found; CI's per-file gate needs it." >&2
-    echo "       Install CI's pin: pip install \"juniper-ci-tools>=0.9.0,<0.10.0\"" >&2
+    echo "       Install CI's pin: pip install \"juniper-ci-tools>=0.10.1,<0.12.0\"" >&2
     exit 2
 fi
 
