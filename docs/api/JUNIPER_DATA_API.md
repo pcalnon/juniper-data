@@ -1,7 +1,7 @@
 # JuniperData API Reference
 
-**Version:** 0.4.4
-**Last Updated:** 2026-10-08
+**Version:** 0.4.5
+**Last Updated:** 2026-12-04
 **Base URL:** `http://localhost:8100`  
 **API Prefix:** `/v1`
 
@@ -1286,6 +1286,21 @@ Bare `equities_seq` defaults leave NaN in `X` columns 7, 8 and 14 (`total_shares
 `symbols` must be an explicit list of at most 14 names; omitting it asks for the 503 bundled constituents, which the symbol cap refuses. `normalize_features: false` restates the default. The model half (`readout`, `ridge`, `rff_features`, `rff_gamma`) belongs on the juniper-recurrence train or cross-validation body. `EquitiesSeqParams` ignores keys it does not declare, so those four sent to `POST /v1/datasets` do nothing. Under `drop`, keep `purchase_date` on or before `start_date`, or leave both at the defaults above.
 
 The values, why each one is stated, and the pins are in [Equities Sequence: Recurrence-Ready Parameters](../REFERENCE.md#equities-sequence-recurrence-ready-parameters).
+
+#### equities_seq feature_set
+
+`equities_seq` takes an opt-in `feature_set` (juniper-data#560). `"levels"`, the default, is the 15 level columns. `"log_return_range"` replaces them with two scale-free columns built from the prices alone: `log_return` = ln(close_t / close_{t−1}) (a ticker's first row uses its own open) and `log_range` = ln(high_t / low_t). The rows, windows, dates, `dt` and targets are the ones the same request returns under `"levels"`.
+
+```json
+{"generator": "equities_seq", "params": {"symbols": ["AAPL"], "fundamentals_fill": "drop", "regression_target": "log_return", "feature_set": "log_return_range"}}
+```
+
+- With `"normalize_features": true` it is a **400** `Invalid parameters: …`, decided before the cache.
+- A ticker with a non-positive or non-finite price that a column reads is a **400** with the generic detail `Invalid request parameters`: the `ValueError` naming the ticker and the first such session is logged at DEBUG only (`batch-create` reports `Dataset creation failed (ref: …)`).
+- A request that omits the field, or states `"levels"`, keeps the `dataset_id` it had before the field existed. An opt-in request hashes to an id of its own and `meta.params.feature_set` records it.
+- A deployment older than the field ignores the key, as it ignores any key it does not declare, and returns the 15 levels: check `meta.n_features` is `2`.
+
+Details: [equities_seq Feature Set](../REFERENCE.md#equities_seq-feature-set).
 
 ---
 

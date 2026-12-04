@@ -112,6 +112,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`equities_seq` takes an opt-in scale-free `feature_set` (juniper-data#560).** `"levels"`, the default, is the 15
+  level columns, unchanged. `"log_return_range"` replaces them with `log_return` = ln(close_t / close_{t-1}) (a
+  ticker's first row uses its own open) and `log_range` = ln(high_t / low_t). It is R4 of juniper-ml's
+  `notes/JUNIPER_2026-12-01_JUNIPER-RECURRENCE_LMU-EQUITIES-SKILL-STUDY.md` (D, F.1), whose prototype of these two
+  inputs raised the LMU's linear/GCV mean cross-validated r² on the absolute next-day return from -0.934 to +0.077.
+  - **Only the columns of `X` change.** The rows, windows, dates, `dt`, `target_dt` and both targets are what the same
+    request returns under `"levels"`. The fundamentals options still decide which rows exist.
+  - **No existing `dataset_id` moves.** `EquitiesSeqParams` leaves the field out of `model_dump()` while it holds
+    the default, so a request that omits it or states `"levels"` hashes, and stores `meta.params`, exactly as before.
+    Pinned against three ids computed on `main` before the field. `generator_version` stays `6.0.0`.
+  - **Refusals (400):** `normalize_features=true` with the scale-free set, decided before the cache; and a ticker with
+    a non-positive or non-finite price that a column reads.
+  - It matches the study's `ret_range` prototype, to float32 rounding, on every step of a window but the first, where the prototype used the
+    window's own open as the previous close. `docs/REFERENCE.md` § equities_seq Feature Set and the API reference
+    document it; `tests/unit/test_equities_seq_feature_set.py` pins it.
 - **`util/run_tests.py` runs any subset of the tests locally, with the commands CI runs.** A thin `RepoSpec` over the
   shared engine, `juniper_ci_tools.run_tests` in juniper-ci-tools 0.10.1: step 5 of § 4.3 of juniper-ml's
   `notes/JUNIPER_2026-11-26_JUNIPER-ECOSYSTEM_RUN-TESTS-ENGINE-EXTRACTION-PROPOSAL.md`. It reads the lanes from the

@@ -62,6 +62,22 @@ Sources, both in juniper-ml ``notes/``:
 (W1.1, F-P1, the R4 note) and ``JUNIPER_2026-10-04_JUNIPER-RECURRENCE_EQUITIES-CV-BLOWUP-INVESTIGATION.md``
 (§2.3(b), §3.3). Pinned by ``tests/unit/test_equities_seq_generator.py::TestRecurrenceReadyBundle``.
 
+The scale-free feature set (juniper-data#560)
+---------------------------------------------
+``feature_set="log_return_range"`` replaces the 15 level columns of ``X`` with two:
+``log_return`` (``ln(close_t / close_{t-1})``; a ticker's first row uses its open) and
+``log_range`` (``ln(high_t / low_t)``). Everything else in the artifact -- the rows, windows,
+dates, ``dt``, ``target_dt`` and both targets -- is what the same request returns under the
+default ``"levels"``, so the two are a like-for-like comparison. It reads no fundamental, so its
+``X`` has none of the NaN of columns 7, 8 and 14 under the bare defaults; the fundamentals
+options still decide which rows exist. It refuses ``normalize_features=True``. The default is
+left out of the hashed params (``EquitiesSeqParams._omit_default_feature_set``), so the field
+moved no existing ``dataset_id``. Evidence: juniper-ml
+``notes/JUNIPER_2026-12-01_JUNIPER-RECURRENCE_LMU-EQUITIES-SKILL-STUDY.md`` (D, F.1), where the
+prototype ``ret_range`` raised the linear/GCV readout's mean cross-validated r² on the absolute
+next-day return from -0.934 (positive on 1 of 12 datasets) to +0.077 (12 of 12);
+``_log_return_range_features`` records where the two differ.
+
 The ``dataset_id`` is request-addressed (W5.7, F-P8)
 ---------------------------------------------------
 ``dataset_id`` hashes the generator, its ``VERSION`` and the request params -- not the arrays.
@@ -89,6 +105,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
+from typing import Any
 
 import numpy as np
 
@@ -100,6 +117,7 @@ except ImportError:  # pragma: no cover - exercised only without the equities ex
 from juniper_data.core.limits import DATA_QUALITY_META_KEY, TRUNCATION_META_KEY
 from juniper_data.core.split import temporal_split_indices
 from juniper_data.generators._sequence import _yyyymmdd_to_ordinal, window_one_ticker
+from juniper_data.generators.equities.defaults import EQUITIES_SEQ_FEATURE_SET_LEVELS, EQUITIES_SEQ_LOG_RETURN_RANGE_COLUMNS
 from juniper_data.generators.equities.generator import EQUITIES_DEPS_AVAILABLE, EquitiesGenerator
 
 from .params import EquitiesSeqParams
@@ -197,12 +215,14 @@ class EquitiesSeqGenerator:
         ``ticker_vocab``.
 
         Args:
-            params: ``EquitiesSeqParams`` (equities config + ``lookback``).
+            params: ``EquitiesSeqParams`` (equities config + ``lookback`` + ``feature_set``).
 
         Raises:
             ImportError: if the optional ``equities`` extra is not installed.
             ValueError: if no symbol yielded data, or none had more than
-                ``lookback + 1`` rows (so no window could be built).
+                ``lookback + 1`` rows (so no window could be built), or -- under
+                ``feature_set="log_return_range"`` -- a ticker has a non-positive or
+                non-finite price (``_log_return_range_features``).
         """
         if not EQUITIES_DEPS_AVAILABLE:
             raise ImportError(EquitiesSeqGenerator.install_hint())
@@ -279,7 +299,9 @@ class EquitiesSeqGenerator:
             if n_rows <= params.lookback + 1:
                 _logger.info("equities_seq: %s has %d rows (need > lookback+1=%d) -> no windows", ticker, n_rows, params.lookback + 1)
                 continue
-            feats = EquitiesGenerator._features(frame, norm)
+            # juniper-data#560: the feature set changes the columns of X and nothing else -- the
+            # rows, the windows, the dates and the targets below do not read it.
+            feats = EquitiesGenerator._features(frame, norm) if params.feature_set == EQUITIES_SEQ_FEATURE_SET_LEVELS else EquitiesSeqGenerator._log_return_range_features(ticker, frame)
             dates = EquitiesGenerator._dates_yyyymmdd(frame)
             y_dir = EquitiesGenerator._direction_onehot(frame)
             EquitiesGenerator._check_return_target_inputs(ticker, frame, params.regression_target)
@@ -333,6 +355,56 @@ class EquitiesSeqGenerator:
             arrays[DATA_QUALITY_META_KEY] = quality_meta
 
         return arrays
+
+    @staticmethod
+    def _log_return_range_features(ticker: str, frame: Any) -> np.ndarray:
+        """Build the ``log_return_range`` feature matrix: ``(n, 2)`` float32 (juniper-data#560).
+
+        Column 0, ``log_return``, is ``ln(close_t / close_{t-1})``: the previous ROW of the
+        ticker's conditioned series, so the return spans the session gap and a row has the same
+        value in every window that holds it. A ticker's first row has no previous close and uses
+        its own open, ``ln(close_0 / open_0)``. Column 1, ``log_range``, is ``ln(high_t / low_t)``.
+        Both read only the row and the one before it, so neither looks ahead.
+
+        This is juniper-ml's LMU equities study prototype ``ret_range``
+        (``util/ad-hoc/2026-12-01_lmu_equities_harness.py``, ``transform_features``) on every
+        step of a window but the first. The prototype saw only the window, so on a window's first
+        step it used that row's own open as the previous close; the generator has the previous
+        session and uses its close.
+
+        Computed in float64 and cast to the contract's float32, like ``_regression_target``.
+
+        Raises:
+            ValueError: naming the ticker, the row count and the first offending session, when a
+                price a column reads -- ``close``, ``high`` or ``low`` on any row, ``open`` on the
+                first -- is non-positive or non-finite (its log would be non-finite). The route
+                maps it to 400, as it does ``_check_return_target_inputs``.
+        """
+        if frame.empty:
+            return np.zeros((0, len(EQUITIES_SEQ_LOG_RETURN_RANGE_COLUMNS)), dtype=np.float32)
+        close = frame["close"].to_numpy(dtype=np.float64)
+        high = frame["high"].to_numpy(dtype=np.float64)
+        low = frame["low"].to_numpy(dtype=np.float64)
+        first_open = float(frame["open"].iloc[0])
+        bad = ~(np.isfinite(close) & np.isfinite(high) & np.isfinite(low) & (close > 0.0) & (high > 0.0) & (low > 0.0))
+        bad[0] |= not (np.isfinite(first_open) and first_open > 0.0)
+        if bad.any():
+            first = pd.Timestamp(frame.index[int(np.argmax(bad))]).date()
+            raise ValueError(f"equities_seq: {ticker} has {int(bad.sum())} row(s) with a non-positive or non-finite price (first {first}); feature_set='log_return_range' would be non-finite there. Re-submit with feature_set='levels', or a date range that excludes those sessions.")
+        previous_close = np.empty_like(close)
+        previous_close[0] = first_open
+        previous_close[1:] = close[:-1]
+        # Positive, finite prices can still give a ratio that overflows to inf, or underflows to 0 (whose log is
+        # -inf), at the extremes of float64; the output is checked as well as the inputs.
+        with np.errstate(over="ignore", under="ignore", divide="ignore"):
+            log_return = np.log(close / previous_close)
+            log_range = np.log(high / low)
+        out = np.column_stack([log_return, log_range]).astype(np.float32)
+        overflow = ~np.isfinite(out).all(axis=1)
+        if overflow.any():
+            first = pd.Timestamp(frame.index[int(np.argmax(overflow))]).date()
+            raise ValueError(f"equities_seq: {ticker} has {int(overflow.sum())} row(s) whose price ratio overflows or underflows (first {first}); feature_set='log_return_range' would be non-finite there. Re-submit with feature_set='levels', or a date range that excludes those sessions.")
+        return out
 
     @staticmethod
     def _assemble(per_ticker: list[dict[str, dict[str, np.ndarray]]]) -> dict[str, np.ndarray]:
