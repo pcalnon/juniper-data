@@ -1,8 +1,8 @@
 # Juniper Data Reference
 
-**Version:** 0.4.14
+**Version:** 0.4.15
 **Status:** Active
-**Last Updated:** November 30, 2026
+**Last Updated:** December 4, 2026
 **Project:** Juniper Data - Dataset Generation Service
 
 ---
@@ -39,6 +39,7 @@
 - [Docker Reference](#docker-reference)
 - [Equities Symbol Cap](#equities-symbol-cap)
 - [Equities Sequence: Recurrence-Ready Parameters](#equities-sequence-recurrence-ready-parameters)
+- [equities_seq Feature Set](#equities_seq-feature-set)
 - [equities_seq Declared Regression](#equities_seq-declared-regression)
 - [Sequence Windowing](#sequence-windowing)
 - [ARC-AGI Artifacts](#arc-agi-artifacts)
@@ -2286,6 +2287,47 @@ This **applies the plan's recommended R3 pending the Overtoad's ruling** (altern
 
 Pins: `TestCostBasisUnderDrop` in `tests/unit/test_equities_generator.py`; `test_create_dataset_refuses_drop_with_a_later_purchase_before_the_cache` in `tests/unit/test_api_routes.py`;
 `TestRecurrenceReadyBundle` in `tests/unit/test_equities_seq_generator.py`.
+
+---
+
+## equities_seq Feature Set
+
+`EquitiesSeqParams.feature_set` (juniper-data#560) chooses the columns of `X`. It is R4 of juniper-ml's LMU equities skill study
+(`notes/JUNIPER_2026-12-01_JUNIPER-RECURRENCE_LMU-EQUITIES-SKILL-STUDY.md`, D and F.1). There, log returns and the log high/low range in place of the levels took the linear/GCV readout's
+mean cross-validated r² on the absolute next-day return from −0.934 (positive on 1 of 12 development datasets) to +0.077 (positive on 12 of 12). On the return target they cut the
+variance and gave no skill (D). Flat `equities` has no feature set.
+
+| `feature_set` | Columns of `X`, in order | Defined in `generators/equities/defaults.py` |
+|---------------|--------------------------|----------------------------------------------|
+| `"levels"` (default) | the 15 level features | `EQUITIES_FEATURE_COLUMNS` |
+| `"log_return_range"` | `log_return`, `log_range` | `EQUITIES_SEQ_LOG_RETURN_RANGE_COLUMNS` |
+
+- **`log_return`** is ln(close_t / close_{t−1}), where t−1 is the previous row of the ticker's conditioned series. It spans the session gap, and a row has the same value in every window that holds it. A ticker's first row has no previous close and uses its own open, ln(close_0 / open_0).
+  Under `fundamentals_fill="drop"` that is the first row the drop KEPT: the download held the previous session's close, so this one value per ticker is intraday,
+  and the same session's `log_return` differs from a `"nan"` or `"zero"` request's. `test_under_drop_the_first_kept_row_uses_its_open` pins it.
+  `close` is split-adjusted and not dividend-adjusted, so this is a price return, not a total return: on an ex-dividend date it is lower than the total return by about the dividend yield, D / close_{t−1}.
+- **`log_range`** is ln(high_t / low_t).
+- Both are computed in float64 from the conditioned frame and cast to the contract's float32 (`EquitiesSeqGenerator._log_return_range_features`).
+
+**Only the columns change.** Neither the rows nor the windows read the feature set: two requests that differ only in `feature_set` return the same `date`, `dt`, `target_dt`, `window_end_date`, `ticker_code`, `observed_mask`, `y` and `y_reg`, and the same `ticker_vocab`.
+So they are a like-for-like comparison. The fundamentals options (`fundamentals_fill`, `incomplete_rows`, `allow_truncation`) still decide which rows and tickers exist, although neither column reads a fundamental:
+an unrescued ticker is refused under the shut gate exactly as under `"levels"`. `X` itself carries none of the NaN that columns 7, 8 and 14 hold at the bare defaults.
+
+**The `dataset_id` of a default request is unchanged.** The id hashes `params.model_dump()`, and a dump fills Field defaults, so a new field with a default would have moved every `equities_seq` id
+and re-minted every cached artifact on its next request (from a fresh download, unless the raw download cache holds that ticker and date range). `EquitiesSeqParams._omit_default_feature_set` (a wrap `model_serializer`) leaves `feature_set` out of the dump while it holds `"levels"`.
+A request that omits it or states `"levels"` keeps its id and its stored `meta.params`, which `TestTheDefaultIsUnchanged` pins against ids computed before the field existed.
+An opt-in request dumps the field, so it hashes to an id of its own and its `meta.params.feature_set` records the choice. `generator_version` stays `6.0.0`.
+
+| Request | Outcome |
+|---------|---------|
+| `"log_return_range"` with `normalize_features: true` | **400** `Invalid parameters: …`, decided in the params model before the cache: min-max scaling would move a zero return off zero |
+| `"log_return_range"`, a ticker with a non-positive or non-finite `close`, `high` or `low` on any row, or `open` on its first | **400** with the generic detail `Invalid request parameters` (the app's `ValueError` handler does not echo it); the `ValueError` names the ticker, the row count and the first such session in the server's DEBUG log only. `batch-create` reports `Dataset creation failed (ref: …)` |
+| `feature_set` sent to a deployment older than the field | Ignored, as is any key `EquitiesSeqParams` does not declare: the artifact has the 15 levels. Check `meta.n_features` is `2` |
+
+**Against the study's prototype.** The columns agree with the harness's `ret_range` (juniper-ml `util/ad-hoc/2026-12-01_lmu_equities_harness.py`, `transform_features`) on every step of a window but the first, to float32 rounding: the prototype takes the logs of the float32 levels artifact's prices, the generator those of the float64 conditioned frame (they differ by up to about 1e-7; the prototype also maps a non-positive price to 0 where the generator refuses).
+The prototype saw only the window, so on a window's first step it used that row's own open as the previous close (an intraday return). The generator has the previous session and uses its close.
+
+Pins: `tests/unit/test_equities_seq_feature_set.py`.
 
 ---
 
