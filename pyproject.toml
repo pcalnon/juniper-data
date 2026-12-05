@@ -27,7 +27,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "juniper-data"
-version = "0.17.1"
+version = "0.18.0"
 description = "Dataset generation and management service for the Juniper ecosystem"
 readme = "README.md"
 license = { text = "MIT" }
@@ -119,7 +119,12 @@ api = [
     # and FailedAuthThrottle are its copies in api/security.py, already fixed
     # in 0.17.0 (#440, #476), so this floor is consistency with the lock and
     # the sibling services.
-    "juniper-service-core>=0.7.1,<0.8.0",
+    # Floor 0.7.2 (0.18.0; ruling 1 of 2026-11-09, R19 of juniper-ml's
+    # R-OBS-SC-2 follow-ups): the lock has pinned 0.7.2 since #525, and
+    # 0.7.2 rounds FailedAuthThrottle's Retry-After up. juniper-data imports
+    # only enforce_auth_posture from service-core, so this floor, too, is
+    # consistency with the lock and the sibling services.
+    "juniper-service-core>=0.7.2,<0.8.0",
 ]
 test = [
     "pytest>=7.0.0",
