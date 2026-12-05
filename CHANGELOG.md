@@ -7,8 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-05
+
 ### Changed
 
+- **A correction to 0.17.0's notes: #437 changed a contract, and they did not mark it breaking** (P3 D-07,
+  Overtoad ruling 2026-11-06). Since 0.17.0, `equities_seq` is a `regression` generator at `generator_version`
+  6.0.0, so an artifact minted at 6.0.0 stores `null` for `n_classes` and `class_distribution`, which a 5.0.0
+  artifact filled in. A client that reads either field from an `equities_seq` artifact minted by 0.17.0 or later
+  gets `null`; one minted earlier keeps its values under its own `dataset_id`. `CHANGELOG.md`'s `[0.17.0]` entry
+  for #437 now carries the BREAKING tag; the 0.17.0 Release body and its artifacts are unchanged.
+- **BREAKING (default): the equities generators record every symbol they lose, refuse a lost requested one by
+  default, guard the return targets, and say whether the price response carried the action
+  columns** (W5.7 of juniper-ml
+  `notes/JUNIPER_2026-10-03_JUNIPER-RECURRENCE_EQUITIES-END-TO-END-AUDIT-AND-DEVELOPMENT-PLAN.md`:
+  F-P5, F-P6, F-P8; the motivating case is
+  `notes/JUNIPER_2026-10-04_JUNIPER-RECURRENCE_EQUITIES-CV-BLOWUP-INVESTIGATION.md` §1.1, two mints
+  of one `dataset_id` 85 s apart, the second lacking the action columns and served as complete).
+  - **The default changes.** A request that names its symbols and loses some of them now gets **422**, where
+    0.17.1 minted a silently partial dataset; one that gets no usable data for any of them still gets the older
+    `No data could be retrieved` (400). A caller that relied on the silent shrink sends `allow_truncation: true`
+    (or the deployment sets `JUNIPER_DATA_EQUITIES_ALLOW_TRUNCATION`) and reads `data_quality.dropped_symbols`.
+  - **Lost symbols (F-P5).** Both generators let the universe shrink in silence: a ticker whose
+    download raised was logged and skipped, one that returned nothing was logged at INFO and
+    skipped, and the artifact was indistinguishable from a complete one. The conditioning loop is
+    now one shared `EquitiesGenerator._condition_universe`, which records each lost ticker with its
+    reason, and `_apply_incomplete_policy` treats a lost **requested** symbol like an unrescued
+    fundamental: **422** `IncompleteDataError` under the shut gate (`rows_affected` 0; the message
+    offers `allow_truncation` only, since no rows exist for `incomplete_rows` to accept or drop),
+    minted without it and recorded under **`data_quality.dropped_symbols`** (symbol → reason) with a
+    WARNING under the open gate. A lost ticker of the default universe is recorded, never refused.
+    For `equities_seq` a ticker that conditions to too few rows for one window is a loss too,
+    classified before the policy; it keeps its `ticker_vocab` slot with zero windows, so the code
+    allocation — and every existing `dataset_id`'s arrays — are unchanged.
+  - **The close guard (F-P6).** `return` / `log_return` over a zero, negative or non-finite
+    `close` / `next_close` produced ±Inf / NaN in `y_reg`, caught only by the recurrence reader
+    after the artifact was minted and cached. `_check_return_target_inputs` refuses per ticker,
+    before the target is computed, with a **400** `ValueError` naming the symbol, the row count
+    and the first offending session. `next_close` is not guarded (a zero price is a value there).
+  - **The action columns (F-P8).** `_condition_one` zero-filled `dividend` / `split_ratio` when the
+    response lacked them, with no log line, under the comment "absent means none happened".
+    yfinance adds both columns, zero-filled, under `actions=True`, so an absent column is an
+    anomalous response (or a cache file written from one). The zero-fill is unchanged; the
+    generator now logs it at WARNING and records **`data_quality.actions_present`** (symbol → bool,
+    every symbol in the arrays). It cannot tell an incomplete response from "no actions in range",
+    so this is recorded, never refused: refusal is a request-level choice. The `equities_seq`
+    module docstring and `docs/REFERENCE.md` § Equities Data Quality Annotation document that
+    **`dataset_id` is request-addressed** and the meta `checksum` is the content fingerprint.
+  - `build_data_quality_meta` gains `dropped` / `actions_present` and returns `None` only when every
+    category is clean; the block gains `dropped_symbols` and `actions_present` (both always present
+    when the block exists). The `symbols` field description states the rule.
+  - **`generator_version` is not bumped** (`equities` 5.0.0, `equities_seq` 6.0.0), as for W1.8: a
+    refused request mints nothing, and every request that still mints emits the arrays it emitted
+    before. An artifact whose `data_quality` has no `actions_present` key predates this change.
+  - Pins: `juniper_data/tests/unit/test_equities_producer_guards.py` (new, 35 tests). The OHLCV
+    fixtures of the equities test modules now carry `Dividends` / `Stock Splits` columns — the
+    real shape of a yfinance response — so a fixture without them is the anomaly under test;
+    `test_absent_action_columns_mean_zero_not_missing` asserts the annotation, and the four
+    skip-branch tests (`test_unknown_symbol_skipped_not_fatal`,
+    `test_generate_skips_ticker_whose_download_raises`, `test_generate_handles_ticker_with_no_data`,
+    `test_generate_skips_ticker_shorter_than_lookback`) open the gate and assert the record.
+  - Applied by juniper-ml `util/ad-hoc/2026-10-19_apply_w5_7_producer_guards.py`.
 - **The CI/CD and product docs record the `@claude` checkout pin, what `Documentation Links` runs, the Gitleaks
   ruleset, and all 16 generators with their sequence windowing.** Four Cursor fleet drafts (juniper-data#509, #510,
   #511, #515) from juniper-ml's 2026-11-06 flood-4 census, carried as one change on `main` at `28078558`, with 70 of
@@ -72,8 +131,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   After the aggregate gate and `scripts/check_module_coverage.py`'s advisory listing, it runs
   `juniper-coverage-gap-map --coverage-json reports/coverage.json --enforce`, the `Unit Tests + Coverage` step: 90%
   statement coverage per file, 95% pooled per sub-module.
-  - **The tool.** `juniper-ci-tools` is not a project dependency. When `juniper-coverage-gap-map` is not on `PATH`, the
-    script exits 2 before the tests and names CI's pin, `pip install "juniper-ci-tools>=0.9.0,<0.10.0"`.
+  - **The tool.** `juniper-ci-tools` was not a project dependency. When `juniper-coverage-gap-map` is not on `PATH`,
+    the script exits 2 before the tests and names CI's pin, which was then
+    `pip install "juniper-ci-tools>=0.9.0,<0.10.0"`. Since #555 (under `### Added`) the `test` extra carries
+    `juniper-ci-tools>=0.10.1,<0.12.0`, which the script names instead.
   - **The docs.** `Makefile`, `AGENTS.md` and `docs/REFERENCE.md` § Coverage Gates said it skipped the per-file gate,
     and now say it runs it.
   - **Measured locally.**
@@ -86,8 +147,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the `v7.0.1` tag, the one exception to the SHA pins in `.github/workflows/`. It now uses
   `3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1`, the SHA that tag resolves to and the one the other workflows
   use. `docs/ci_cd/CICD_REFERENCE.md` drops the exception and lists the workflow in the pin table. The same tag pin
-  stands in the other seven repositories' copies of this workflow, juniper-ml's included; this change is
-  juniper-data's alone.
+  stood then in the other seven repositories' copies of this workflow, juniper-ml's included; each of the seven
+  has since moved to the same SHA pin.
 - **A failed Bandit SARIF upload, or a missing SARIF, now fails `Security Scans` on a pull request (Overtoad ruling
   2026-10-30).** `.github/workflows/ci.yml`'s upload step is `continue-on-error: ${{ github.event_name != 'pull_request' }}`,
   as in juniper-cascor#735, and on a PR it runs even when bandit wrote no SARIF. The required `Bandit` check is created
@@ -101,14 +162,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   merged 2026-10-27) listens for `juniper-data-published`, sets no `run-name:`, and checks the released
   version's generator schemas against its snapshots. `docs/REFERENCE.md`, `docs/ci_cd/CICD_MANUAL.md` and
   `docs/ci_cd/CICD_REFERENCE.md` name both consumers, and `test_notify_consumers_dispatch.py` pins the two-repo
-  matrix. Whether `CROSS_REPO_DISPATCH_TOKEN` can dispatch into canopy is settled by a `workflow_dispatch`
-  re-send for 0.17.1 once this merges.
+  matrix. `CROSS_REPO_DISPATCH_TOKEN` can dispatch into canopy: the `workflow_dispatch` re-send for 0.17.1, run
+  just after the merge (2026-10-30, run 41027844552), started canopy's `juniper-data Schema Drift` for 0.17.1
+  (run 41027857909), which passed.
 - **Temporary files go in the repo's gitignored `tmp/`, never `/tmp` (Overtoad directive, 2026-10-26), and the
   Overtoad's rulings on it are applied.** `/tmp/` is ignored, the one test that wrote under `/tmp` uses
   `tmp_path`, and `AGENTS.md` § Temporary files carries the rule and the rulings, retention included.
   `juniper-check-doc-links` passes `--exclude tmp` in the pre-commit hook and in CI, and `.dockerignore` lists
   `tmp/` (beside the `*.tmp` file suffix); nothing keeps pytest out of it, and counting scripts are to choose
   their scope as to `tmp/` deliberately (the Overtoad's revised ruling).
+- **The image's dependency lock moved** (`requirements.lock`): Dependabot #480, #485, #491, #504, #506, #526, #544,
+  #548 and #557, the lock moves in #525 (under `### Security`), #554 and #555, and #561. From 0.17.1's image to this
+  one, 56 pins differ. The wheel's declared requirements move only where this release's other entries say (#554's
+  floors, #555's `juniper-ci-tools` in the `test` extra, and the `juniper-service-core>=0.7.2` floor under
+  `### Security`); this entry is the image (`Dockerfile:33` installs the lock).
+  - **Replaced or removed.** `huggingface-hub` 1.33.0 -> 2.5.0 takes `httpx2` and `httpcore2` (2.17.0, with
+    `truststore` 0.10.5) in place of `httpx` 0.28.1 and `httpcore` 1.0.9 (#480). `aiohttp`, which `fsspec` pulled,
+    leaves with `aiohappyeyeballs`, `aiosignal`, `attrs`, `frozenlist`, `multidict`, `propcache` and `yarl` (#544,
+    which also moved `fsspec` to 2026.9.0 and `datasets` to 5.2.0). `python-dateutil` 4.0.0 drops `six` and takes
+    `tzdata` 2026.6, and `yfinance` 1.8.0 drops `multitasking` (#491, #504, #506).
+  - **Major versions.** `sentry-sdk` 2.71.0 -> 3.0.2: 3.0.0 came with #548, and the Sentry DSN entry under `### Fixed`
+    has what it broke and how #554 repaired it. Also `pillow` 12.3.0 -> 13.0.0, `pyarrow` 25.0.1 -> 26.0.1,
+    `python-dateutil` 2.9.0.post0 -> 4.0.0, `cachetools` 7.2.0 -> 8.0.5 and `soupsieve` 2.10 -> 4.1.4.
+  - **The service stack.** `fastapi` 0.142.2 -> 0.165.0, `starlette` 1.7.0 -> 1.10.0, `uvicorn` 0.54.0 -> 0.55.0,
+    `pydantic` 2.13.5 -> 2.14.4, `pydantic-settings` 2.15.0 -> 2.16.3, `juniper-observability` 0.4.1 -> 0.4.4 (0.4.4
+    came with #557) and `juniper-service-core` 0.7.1 -> 0.7.2 (`### Security` has the two patches).
+  - **The data stack.** `pandas` 3.0.6 -> 3.1.2, `numpy` 2.5.3 -> 2.5.5, `datasets` 5.0.1 -> 5.2.0, `yfinance`
+    1.7.0 -> 1.8.0 and `curl-cffi` 0.16.3 -> 0.17.0. The other 20 pins move by a minor or patch version.
 
 ### Added
 
@@ -237,54 +317,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - #524's docstring said the leakage property test stays green if this helper stops reserving a row for each
       partition. It asserts a non-empty validation split, and failed when the validation row was dropped. It misses
       the train and test rows, which is what the docstring now says.
-- **The equities generators record every symbol they lose, refuse a lost requested one by
-  default, guard the return targets, and say whether the price response carried the action
-  columns** (W5.7 of juniper-ml
-  `notes/JUNIPER_2026-10-03_JUNIPER-RECURRENCE_EQUITIES-END-TO-END-AUDIT-AND-DEVELOPMENT-PLAN.md`:
-  F-P5, F-P6, F-P8; the motivating case is
-  `notes/JUNIPER_2026-10-04_JUNIPER-RECURRENCE_EQUITIES-CV-BLOWUP-INVESTIGATION.md` §1.1, two mints
-  of one `dataset_id` 85 s apart, the second lacking the action columns and served as complete).
-  - **Lost symbols (F-P5).** Both generators let the universe shrink in silence: a ticker whose
-    download raised was logged and skipped, one that returned nothing was logged at INFO and
-    skipped, and the artifact was indistinguishable from a complete one. The conditioning loop is
-    now one shared `EquitiesGenerator._condition_universe`, which records each lost ticker with its
-    reason, and `_apply_incomplete_policy` treats a lost **requested** symbol like an unrescued
-    fundamental: **422** `IncompleteDataError` under the shut gate (`rows_affected` 0; the message
-    offers `allow_truncation` only, since no rows exist for `incomplete_rows` to accept or drop),
-    minted without it and recorded under **`data_quality.dropped_symbols`** (symbol → reason) with a
-    WARNING under the open gate. A lost ticker of the default universe is recorded, never refused.
-    For `equities_seq` a ticker that conditions to too few rows for one window is a loss too,
-    classified before the policy; it keeps its `ticker_vocab` slot with zero windows, so the code
-    allocation — and every existing `dataset_id`'s arrays — are unchanged.
-  - **The close guard (F-P6).** `return` / `log_return` over a zero, negative or non-finite
-    `close` / `next_close` produced ±Inf / NaN in `y_reg`, caught only by the recurrence reader
-    after the artifact was minted and cached. `_check_return_target_inputs` refuses per ticker,
-    before the target is computed, with a **400** `ValueError` naming the symbol, the row count
-    and the first offending session. `next_close` is not guarded (a zero price is a value there).
-  - **The action columns (F-P8).** `_condition_one` zero-filled `dividend` / `split_ratio` when the
-    response lacked them, with no log line, under the comment "absent means none happened".
-    yfinance adds both columns, zero-filled, under `actions=True`, so an absent column is an
-    anomalous response (or a cache file written from one). The zero-fill is unchanged; the
-    generator now logs it at WARNING and records **`data_quality.actions_present`** (symbol → bool,
-    every symbol in the arrays). It cannot tell an incomplete response from "no actions in range",
-    so this is recorded, never refused: refusal is a request-level choice. The `equities_seq`
-    module docstring and `docs/REFERENCE.md` § Equities Data Quality Annotation document that
-    **`dataset_id` is request-addressed** and the meta `checksum` is the content fingerprint.
-  - `build_data_quality_meta` gains `dropped` / `actions_present` and returns `None` only when every
-    category is clean; the block gains `dropped_symbols` and `actions_present` (both always present
-    when the block exists). The `symbols` field description states the rule.
-  - **`generator_version` is not bumped** (`equities` 5.0.0, `equities_seq` 6.0.0), as for W1.8: a
-    refused request mints nothing, and every request that still mints emits the arrays it emitted
-    before. An artifact whose `data_quality` has no `actions_present` key predates this change.
-  - Pins: `juniper_data/tests/unit/test_equities_producer_guards.py` (new, 35 tests). The OHLCV
-    fixtures of the equities test modules now carry `Dividends` / `Stock Splits` columns — the
-    real shape of a yfinance response — so a fixture without them is the anomaly under test;
-    `test_absent_action_columns_mean_zero_not_missing` asserts the annotation, and the four
-    skip-branch tests (`test_unknown_symbol_skipped_not_fatal`,
-    `test_generate_skips_ticker_whose_download_raises`, `test_generate_handles_ticker_with_no_data`,
-    `test_generate_skips_ticker_shorter_than_lookback`) open the gate and assert the record.
-  - Applied by juniper-ml `util/ad-hoc/2026-10-19_apply_w5_7_producer_guards.py`.
-
 - **A telemetry test that runs on every FastAPI the floor admits.** In
   `juniper_data/tests/unit/test_api_app.py`, #454's `test_create_app_disables_fastapi_native_telemetry` reads
   `app._telemetry` and skips below FastAPI 0.142. There `telemetry=` is not a parameter, and FastAPI keeps it, as
@@ -380,8 +412,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Build once.** A new job, `Build and Validate`, runs the commands both publish jobs ran (`pip install build
     twine`, `python -m build`, `twine check dist/*`) once, records `SHA256SUMS`, and uploads `dist/` and `SHA256SUMS`
     as one artifact, `juniper-data-dist`, kept 90 days so it outlives the `pypi` gate (at most 30 days) and the 30-day
-    re-run window. Its guard, `startsWith(github.event.release.tag_name, 'v')`, matches all 15 juniper-data release
-    tags and the guard `publish-image.yml` applies to the same release event; a dispatch has no release tag, so it
+    re-run window. Its guard, `startsWith(github.event.release.tag_name, 'v')`, matches every juniper-data release
+    tag (the 15 before this release, and `v0.18.0`) and the guard `publish-image.yml` applies to the same release
+    event; a dispatch has no release tag, so it
     builds nothing. On a re-run attempt its first step, `Reuse an earlier attempt's artifact`, finds the run's
     artifact and skips every later step: download-artifact takes the newest artifact of a name, so a rebuild would
     become the file PyPI receives.
@@ -427,7 +460,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   push, PR, or merge"). juniper-data#538 measured the gap here: with its 3.15 leg failed on purpose (run
   43655144734), the Quality Gate passed but the leg's own check read `failure`. A pull request with such a leg shows
   a red X and "Some checks were not successful", its merge state reads `UNSTABLE`, and `gh pr checks` and any tool
-  that reads every check call it failing. The 3.15 unit leg passes on `main` today, so none shows red yet.
+  that reads every check call it failing. The 3.15 unit leg passed on `main` when this merged (2026-11-15), so none showed red then.
   - Every step of `ci.yml`'s `unit-tests` and of `scheduled-tests.yml`'s `slow-or-integration-tests` now carries an
     `id` and `continue-on-error: ${{ matrix.experimental == true }}`, so on the 3.15 leg a failing step neither stops
     the job nor turns its check red. A last step, `Report the informational Python 3.15 result`
@@ -490,7 +523,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     latter also listed `dependency-docs` and `security` as success-only and omitted `docker-build`.
 - **44 of `test_security.py`'s 116 tests never ran in CI; the module is now marked `unit`**
   (`juniper_data/tests/unit/test_security.py`; the Overtoad's ruling 17 of 2026-11-09 in juniper-ml's Cursor flood-4
-  arc, which that record's next update adds to §8 of
+  arc, recorded in §8 of
   `notes/JUNIPER_2026-11-06_JUNIPER-ECOSYSTEM_CURSOR-FLOOD-4-DISPOSITION.md`). CI's unit lane runs
   `pytest -m "unit and not slow" juniper_data/tests/unit` and no conftest auto-marks, so the four classes that
   carried no `unit` mark -- `TestAPIKeyAuth` (18 tests), `TestRateLimiter` (15), `TestSecurityModuleFunctions` (5)
@@ -505,10 +538,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     keeping blank keys (APD-DATA-003), `RateLimiter._get_key`'s `ip:unknown` fallback, and
     `Settings._parse_api_keys`' list-branch filter. With each break in place, the unit lane as main selected it
     still passed (all 2,271 selected; 2,264 passed, 7 skipped locally): only the 44 caught any of the three.
-  - Not changed here: 178 more tests in 9 other files run in no CI lane (an unmarked class or module, or a
-    class marked only `api` or `performance`, which no lane selects). They are reported for a follow-up.
+  - Not changed here: 178 more tests in 9 other files ran in no CI lane (an unmarked class or module, or a
+    class marked only `api` or `performance`, which no lane selected). This release carries both follow-ups: the
+    next entry gives 137 of them a lane, and under `### Added` the daily `Scheduled Tests` workflow runs the
+    other 41, the benchmarks.
 - **137 more tests ran in no CI lane; each now runs in the unit lane or the integration lane** (the Overtoad's ruling
-  of 2026-11-12 in juniper-ml's Cursor flood-4 arc, which that record's next update adds to §8 of
+  of 2026-11-12 in juniper-ml's Cursor flood-4 arc, ruling 25 in §8 of
   `notes/JUNIPER_2026-11-06_JUNIPER-ECOSYSTEM_CURSOR-FLOOD-4-DISPOSITION.md`; the method is juniper-data#529's). A
   lane selects by directory and by marker, `pyproject.toml` sets `--strict-markers`, and no conftest marks a test by
   its directory, so these tests were collected, deselected and never run in CI; only a local `pytest` ran them.
@@ -535,10 +570,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `RequestValidationError` handler left unregistered, a renamed readiness dependency key, `SecurityMiddleware`
     exempting no path, and batch-create answering 201 after creating nothing. With the break in place, the first
     four pass the unit lane and the integration lane as main selected them: only the newly run tests see them.
-  - Still in no lane: the 41 benchmarks in `juniper_data/tests/performance/` (marked `performance`, which no
-    workflow selects). `docs/testing/TESTING_MANUAL.md` and `docs/testing/TESTING_REFERENCE.md` gave "Benchmarks
-    disabled by default" as their CI behaviour; both now say that no workflow runs them, as does `AGENTS.md`, and
-    the manual states the directory-and-marker rule. `docs/REFERENCE.md` and `AGENTS.md` no longer list
+  - Left in no lane by this change: the 41 benchmarks in `juniper_data/tests/performance/` (marked `performance`,
+    which no workflow then selected). `docs/testing/TESTING_MANUAL.md` and `docs/testing/TESTING_REFERENCE.md` gave
+    "Benchmarks disabled by default" as their CI behaviour; both then said that no workflow runs them, as did
+    `AGENTS.md`. The `Scheduled Tests` entry under `### Added` gives the benchmarks a lane, and all three now say
+    so. The manual states the directory-and-marker rule. `docs/REFERENCE.md` and `AGENTS.md` no longer list
     `tests/api/`.
 - **The lockfile regen can no longer commit an empty `requirements.lock`**
   (`.github/workflows/lockfile-update.yml`). The GraphQL payload was built with
@@ -613,16 +649,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `continue-on-error` SARIF upload. A `data-client-updated` dispatch cancels an in-flight push run on
     `main` and tests the same commit.
 - **The Codecov upload is documented as it behaves: tokenless, and rejected until 2026-10-27** (same
-  record, §8, where it was an unverified lead). No `CODECOV_TOKEN` secret exists in the Actions,
-  Dependabot or environment stores, so the Python 3.14 leg uploads with an empty token. Codecov answered
+  record, §8, where it was an unverified lead). No `CODECOV_TOKEN` secret existed then in the Actions,
+  Dependabot or environment stores, so the Python 3.14 leg uploaded with an empty token. Codecov answered
   `Token required - not valid tokenless upload` on push, pull-request, Dependabot, scheduled and dispatch
-  runs, from the oldest log GitHub keeps (2026-07-30) to 2026-10-27 22:51 UTC, and held no coverage for
+  runs, from the oldest log GitHub then kept (2026-07-30) to 2026-10-27 22:51 UTC, and held no coverage for
   the repository. At 23:47 UTC it accepted one, from a pull request in this repository, with nothing
   changed here (the action's inputs differed only in the commit SHA), so the change is on Codecov's side.
   `fail_ci_if_error: false` keeps the step green either way and it posts no annotation, so it gates
   nothing. `docs/ci_cd/CICD_MANUAL.md` § Job: `unit-tests` and `docs/ci_cd/CICD_REFERENCE.md`
-  § Secrets Reference described the secret as in use; both now say it is not set. The workflow is
-  unchanged: only the Overtoad can add the secret, or remove the step.
+  § Secrets Reference described the secret as in use; both then said it was not set. The workflow is
+  unchanged: only the Overtoad can add the secret, or remove the step. The secret is now in the Actions store
+  (since 2026-10-29: the next entry's Codecov item) and the Dependabot store (since 2026-11-04).
 - **The required `Slow Tests` job can fail, and the CI claims juniper-data#499's lane found stale now
   say what the workflows do** (juniper-ml
   `notes/JUNIPER_2026-10-08_JUNIPER-ECOSYSTEM_CURSOR-FLOOD-3-DISPOSITION.md` §4: the row of stale
@@ -664,10 +701,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     trigger. It does not, and the guard is the only workflow here that declares one. Comments only.
   - **Codecov (Overtoad ruling, 2026-10-29).** The Overtoad added the `CODECOV_TOKEN` Actions secret on
     2026-10-29 (22:15:30 UTC), so the upload juniper-data#499 documented as tokenless now carries a
-    token. The Dependabot secret store does not hold it, so a run that Dependabot triggers still
-    uploads without one. `docs/REFERENCE.md`, `docs/ci_cd/CICD_MANUAL.md` and
-    `docs/ci_cd/CICD_REFERENCE.md` say so. The step is unchanged and still cannot fail
-    (`fail_ci_if_error: false`).
+    token. The Dependabot secret store did not hold it then, so a run that Dependabot triggered still
+    uploaded without one, and `docs/REFERENCE.md`, `docs/ci_cd/CICD_MANUAL.md` and
+    `docs/ci_cd/CICD_REFERENCE.md` say so. That store holds it since 2026-11-04 (11:18:44 UTC): a run Dependabot
+    triggered on 2026-11-30 (run 46514726722) uploaded with it, and the three docs have not caught up. The step
+    is unchanged and still cannot fail (`fail_ci_if_error: false`).
 
 - **The service starts with a Sentry DSN set: `juniper-observability>=0.4.3`, `sentry-sdk[fastapi]>=2.35.0,<4`, and
   a test that starts the app on the real SDK** (R15 of juniper-ml's R-OBS-SC-2 follow-ups,
@@ -710,10 +748,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **service-core 0.7.2** rounds `FailedAuthThrottle`'s `Retry-After` up instead of truncating
     it. juniper-data imports only `enforce_auth_posture` from service-core, so the change does not
     reach its own throttle in `api/security.py`, and the pin is consistency with the sibling
-    services.
+    services. That throttle rounds up in this release all the same, through its own copy of the formula (the
+    `Retry-After` entry under `### Fixed`).
   - Regenerated with `--upgrade-package` for the two packages only, compiled onto a copy of the
     lock so every other pin is held (juniper-ml `util/ad-hoc/2026-10-10_targeted_lock_refresh.py`).
-    The `pyproject.toml` floors move in the next release PR.
+    The `pyproject.toml` floors move in this release: `juniper-service-core>=0.7.2,<0.8.0` (ruling 1 of
+    2026-11-09), and `juniper-observability>=0.4.3`, which #554 set (under `### Fixed`), is already above 0.4.2.
 
 - **CI's Gitleaks step loaded zero rules and could not fail; it now loads gitleaks' built-in
   ruleset.** `.gitleaks.toml` held an `[allowlist]` and no `[extend]` table, and a gitleaks v8
@@ -811,9 +851,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     at a time, each undoing one property of the fix (among them the 30-commit cap, `--first-parent`,
     `--remerge-diff` dropped or replaced by a first-parent patch, the octopus refusal, the `git` filter and the exit
     status it passes on), and the tests catch each.
-  - **The same action runs the same way on `pull_request`** in seven other repositories' CI: juniper-ml,
+  - **The same action ran the same way on `pull_request`** in seven other repositories' CI: juniper-ml,
     juniper-canopy, juniper-cascor, juniper-data-client, juniper-cascor-client, juniper-cascor-worker and
-    juniper-deploy. This change is juniper-data's alone.
+    juniper-deploy. Each has since merged a port of this change: juniper-data-client#260 (2026-11-13), then on
+    2026-11-15 juniper-cascor-client#196, juniper-cascor-worker#230, juniper-cascor#761, juniper-deploy#277,
+    juniper-canopy#822 and juniper-ml#2587.
   - Docs: `docs/ci_cd/CICD_MANUAL.md` § Gitleaks ruleset (the event table, what each event does with a merge commit's
     own changes, **Pull requests** and its force-push limit, the self-test, three new troubleshooting entries) and
     `docs/ci_cd/CICD_REFERENCE.md` § Gitleaks engine, its `GITHUB_TOKEN` row and the artifact-retention rows.
@@ -909,8 +951,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.23.0 and `websockets` 17.1 → 17.2, plus eight smaller moves (`charset-normalizer`, `filelock`,
   `huggingface-hub`, `peewee`, `platformdirs`, `python-dotenv`, `pytz`, `soupsieve`). The wheel's declared requirements are
   unchanged; this is the image.
-- **`equities_seq` is declared `regression`, not `classification`, and its `generator_version`
-  is 6.0.0** (X8, Overtoad ruling 2026-09-24). The generator emits two targets: a one-hot next-day
+- **BREAKING (contract): `equities_seq` is declared `regression`, not `classification`, and its `generator_version`
+  is 6.0.0** (X8, Overtoad ruling 2026-09-24; the tag was added in 0.18.0, P3 D-07). The generator emits two targets: a one-hot next-day
   direction (`y_*`) and a next-day close (`y_reg_*`). `task_type` has no word for "both".
   - The one model that trains on it, juniper-recurrence's LMU, reads `y_reg_*` by key, and
     juniper-canopy already labelled it `regression`. So the two vocabularies disagreed, and the
@@ -924,7 +966,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     relabel went stale until #427.
   - **The equities pair now differs for the first time.** Flat `equities` keeps
     `classification` at 5.0.0, because the ruling named `equities_seq` only.
-  - **Consumer census** (all nine repos, plus juniper-slacker): nothing breaks.
+  - **Consumer census** (all nine repos, plus juniper-slacker): nothing in the ecosystem breaks; the BREAKING tag is
+    for clients outside it that read `n_classes` or `class_distribution`.
     - juniper-recurrence never reads juniper-data's `task_type`: its model, crossval and bench
       use the model's own label, and pick `y_reg_*` by key.
     - `GeneratorInfo` does not carry `task_type`, so the `/v1/generators` listing is unchanged.
