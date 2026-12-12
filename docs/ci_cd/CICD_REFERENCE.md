@@ -2,9 +2,9 @@
 
 ## juniper-data CI/CD Jobs, Hooks, and Configuration
 
-**Version:** 0.4.11
+**Version:** 0.4.12
 **Status:** Active
-**Last Updated:** November 30, 2026
+**Last Updated:** December 12, 2026
 **Project:** Juniper - Dataset Generation Service
 
 ---
@@ -352,7 +352,7 @@ Read on 2026-10-29 with `gh api repos/pcalnon/juniper-data/environments` and eac
 
 | Secret | Used By | Purpose |
 |--------|---------|---------|
-| `CODECOV_TOKEN` | ci.yml (unit-tests, Python 3.14 leg) | Codecov.io upload token. **Set** as an Actions secret since 2026-10-29 (22:15:30 UTC). The Dependabot secret store does not hold it, so a run that Dependabot triggers still uploads tokenless and Codecov decides whether to take it. Before 2026-10-29 every upload was tokenless: Codecov rejected each one through 2026-10-27 22:51 UTC with `Token required - not valid tokenless upload`, and accepted them from 23:47 UTC. `fail_ci_if_error: false` keeps the step green either way, so it gates nothing |
+| `CODECOV_TOKEN` | ci.yml (unit-tests, Python 3.14 leg) | Codecov.io upload token. **Set** in both secret stores: as an Actions secret since 2026-10-29 (22:15:30 UTC), and as a Dependabot secret since 2026-11-04 (11:18:44 UTC). A run that Dependabot triggers reads only the Dependabot store, so its upload was tokenless until 2026-11-04 and carries the token since: run 47920551710 (2026-12-07, `Secret source: Dependabot`) logged `Token set from input`. Before 2026-10-29 every upload was tokenless: Codecov rejected each one through 2026-10-27 22:51 UTC with `Token required - not valid tokenless upload`, and accepted them from 23:47 UTC. `fail_ci_if_error: false` keeps the step green either way, so it gates nothing |
 | `GITHUB_TOKEN` | ci.yml (security); publish-image.yml | Built-in. The Gitleaks action uses it in ci.yml on `push`, `schedule` and `workflow_dispatch`; the pull-request Gitleaks scan makes no API call and reads no token. `docker/login-action` uses it to log in to `ghcr.io` in publish-image.yml |
 | `SLACK_WEBHOOK_URL` | main-verify.yml (`Notify on Failure` job); pr-budget-alarm.yml | Slack incoming-webhook URL for two notifications: a failed post-merge verification of `main`, and an open-PR budget breach. **Not set** (Actions secrets read 2026-10-29). Without it, main-verify.yml's step logs that it skipped, and pr-budget-alarm.yml's step writes a `::warning::` annotation instead. Both steps are `continue-on-error: true`, so a failed post never fails a run |
 | `CROSS_REPO_DISPATCH_TOKEN` | lockfile-update.yml; notify-consumers.yml | PAT. The lockfile lane uses it to author the signed lockfile commit so CI re-triggers: Dependabot-triggered runs read the Dependabot secret store, where an empty token is a green skip, and a non-Dependabot run without the token fails. Consumer notification uses it to `repository_dispatch` into another repo (`GITHUB_TOKEN` cannot) and to list that repo's Actions runs |
@@ -421,6 +421,6 @@ The `dependency-docs` job runs that command after `conda-incubator/setup-minicon
 
 ---
 
-**Last Updated:** November 30, 2026
-**Version:** 0.4.11
+**Last Updated:** December 12, 2026
+**Version:** 0.4.12
 **Maintainer:** Paul Calnon
