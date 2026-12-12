@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The CI/CD docs no longer say the Dependabot secret store lacks `CODECOV_TOKEN`** (#569, finding D18-21 of the
+  0.18.0 release-day review). It has held the token since 2026-11-04 (11:18:44 UTC), so a run that Dependabot
+  triggers uploads coverage with it: run 47920551710 (2026-12-07) logged `Secret source: Dependabot` and
+  `Token set from input`. `docs/ci_cd/CICD_MANUAL.md` (0.4.12), `docs/ci_cd/CICD_REFERENCE.md`'s `CODECOV_TOKEN` row
+  (0.4.12) and `docs/REFERENCE.md` (0.4.16) now say both stores hold it, and from when.
+
 ## [0.18.0] - 2026-12-05
 
 ### Changed
