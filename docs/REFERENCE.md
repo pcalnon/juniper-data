@@ -1,8 +1,8 @@
 # Juniper Data Reference
 
-**Version:** 0.4.15
+**Version:** 0.4.16
 **Status:** Active
-**Last Updated:** December 4, 2026
+**Last Updated:** December 12, 2026
 **Project:** Juniper Data - Dataset Generation Service
 
 ---
@@ -2507,7 +2507,7 @@ Notes on `ci.yml`:
 - **The Quality Gate is one required context of 22.** Its `needs:` holds nine jobs. `Async-route audit (BUG-JD-10 class)`, `Memory Budget` and `Slow Tests` sit outside it and are required in their own right, like `Sequence Safety`.
 - **`Bandit` comes from the SARIF upload.** Code scanning posts it after it processes the SARIF that `Security Scans` uploads. On a pull request the upload step always runs and is not `continue-on-error`, so a failed upload, or a missing SARIF, turns `Security Scans` red with the cause in the step log, instead of leaving the PR waiting for a `Bandit` context that never posts (Overtoad ruling 2026-10-30, after juniper-cascor#735). On every other event the step keeps its old tolerance: it is skipped when there is no SARIF, and a failed upload leaves the job green, so there a green `Security Scans` does not show that the upload landed. The ruleset's `code_scanning` rule covers Bandit and CodeQL alerts (alerts at `errors`, security alerts at `high_or_higher`).
 - **A dispatch cancels a push run on `main`.** Runs of this workflow share one concurrency group per ref (`ci-${{ github.ref }}`, `cancel-in-progress: true`). A `data-client-updated` dispatch runs on `main`'s ref, so it cancels an in-flight push run there, and the dispatch run tests the same `main` commit (measured 2026-10-27 at `35658ff3` and `8499cab0`).
-- **The Codecov upload carries a token, except on runs Dependabot triggers.** The Python 3.14 leg uploads `reports/coverage.xml` with `token: ${{ secrets.CODECOV_TOKEN }}`. The Overtoad added the `CODECOV_TOKEN` Actions secret on 2026-10-29 (22:15:30 UTC). The Dependabot secret store does not hold it, and a run that Dependabot triggers reads only that store, so its upload stays tokenless and Codecov decides whether to take it. Before the secret existed every upload was tokenless: from 2026-07-30 (the oldest log GitHub keeps) to 2026-10-27 22:51 UTC Codecov rejected each one with `Token required - not valid tokenless upload`, and from 23:47 UTC that day it accepted them, with nothing changed in this repository. `fail_ci_if_error: false` keeps the step green either way and it posts no annotation, so it gates nothing. Only the step log shows what happened: the action logs `Token set from input` when it has a token, and its wrapper logs `Token length: 0` when it does not. The job's own coverage gates do not depend on it.
+- **The Codecov upload carries a token, on runs Dependabot triggers too.** The Python 3.14 leg uploads `reports/coverage.xml` with `token: ${{ secrets.CODECOV_TOKEN }}`. The Overtoad added the `CODECOV_TOKEN` Actions secret on 2026-10-29 (22:15:30 UTC). A run that Dependabot triggers reads only the Dependabot secret store, which holds `CODECOV_TOKEN` since 2026-11-04 (11:18:44 UTC), so those runs uploaded tokenless until then. One since: run 47920551710 (2026-12-07), whose Python 3.14 job logged `Secret source: Dependabot`, `Token set from input` and `Token length: 36`, and queued its upload. Before the Actions secret existed every upload was tokenless: from 2026-07-30 (the oldest log GitHub keeps) to 2026-10-27 22:51 UTC Codecov rejected each one with `Token required - not valid tokenless upload`, and from 23:47 UTC that day it accepted them, with nothing changed in this repository. `fail_ci_if_error: false` keeps the step green either way and it posts no annotation, so it gates nothing. Only the step log shows what happened: the action logs `Token set from input` when it has a token, and its wrapper logs `Token length: 0` when it does not. The job's own coverage gates do not depend on it.
 
 ### TestPyPI install check
 
@@ -2830,6 +2830,6 @@ git worktree prune
 
 ---
 
-**Last Updated:** November 30, 2026
-**Version:** 0.4.14
+**Last Updated:** December 12, 2026
+**Version:** 0.4.16
 **Maintainer:** Paul Calnon

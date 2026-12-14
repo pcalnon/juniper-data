@@ -2,9 +2,9 @@
 
 ## Comprehensive CI/CD Pipeline Guide for juniper-data
 
-**Version:** 0.4.11
+**Version:** 0.4.12
 **Status:** Active
-**Last Updated:** November 30, 2026
+**Last Updated:** December 12, 2026
 **Project:** Juniper - Dataset Generation Service
 
 ---
@@ -148,7 +148,7 @@ Core test execution with coverage enforcement across Python 3.12, 3.13, and 3.14
 - **Coverage**: `python -m coverage report --fail-under=80` (aggregate, branches counted), then `juniper-coverage-gap-map --coverage-json reports/coverage.json --enforce`, which fails the leg when a file's statement coverage is below 90% or a sub-module's (directory's) pooled statement coverage is below 95%. See [Coverage Gates](../REFERENCE.md#coverage-gates)
 - **Installs juniper-data-client** from `main` branch via git+https
 - **Reports**: JUnit XML, HTML coverage, Cobertura XML, JSON coverage
-- **Codecov upload**: Python 3.14 leg only, with `token: ${{ secrets.CODECOV_TOKEN }}`. The `CODECOV_TOKEN` Actions secret exists since 2026-10-29. The Dependabot secret store does not hold it, so a run that Dependabot triggers uploads tokenless and Codecov decides whether to take it. `fail_ci_if_error: false` keeps the step green either way, so it gates nothing. See the notes under [`REFERENCE.md` § GitHub Actions Workflows](../REFERENCE.md#github-actions-workflows)
+- **Codecov upload**: Python 3.14 leg only, with `token: ${{ secrets.CODECOV_TOKEN }}`. Both secret stores hold `CODECOV_TOKEN`: the Actions store since 2026-10-29, and the Dependabot store, which a run that Dependabot triggers reads instead, since 2026-11-04. So a Dependabot run uploads with the token too: run 47920551710 (2026-12-07) logged `Token set from input`. Until 2026-11-04 those runs uploaded tokenless. `fail_ci_if_error: false` keeps the step green either way, so it gates nothing. See the notes under [`REFERENCE.md` § GitHub Actions Workflows](../REFERENCE.md#github-actions-workflows)
 
 #### Job: `build`
 
