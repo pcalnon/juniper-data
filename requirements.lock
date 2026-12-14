@@ -35,11 +35,11 @@ dill==0.4.1
     # via
     #   datasets
     #   multiprocess
-fastapi==0.165.0
+fastapi==0.165.2
     # via
     #   juniper-data (pyproject.toml)
     #   juniper-service-core
-filelock==4.3.2
+filelock==4.3.3
     # via
     #   datasets
     #   huggingface-hub
@@ -53,15 +53,15 @@ h11==0.16.0
     #   uvicorn
 hf-xet==1.8.0
     # via huggingface-hub
-httpcore2==2.17.0
+httpcore2==2.18.1
     # via httpx2
 httptools==0.9.0
     # via uvicorn
-httpx2==2.17.0
+httpx2==2.18.1
     # via huggingface-hub
-huggingface-hub==2.5.0
+huggingface-hub==2.6.0
     # via datasets
-idna==3.20
+idna==3.21
     # via
     #   anyio
     #   httpx2
@@ -83,7 +83,7 @@ numpy==2.5.5
     #   juniper-service-core
     #   pandas
     #   yfinance
-opentelemetry-api==1.45.3
+opentelemetry-api==1.46.1
     # via fastapi
 packaging==26.4
     # via
@@ -117,7 +117,7 @@ pydantic==2.14.4
     #   pydantic-settings
 pydantic-core==2.50.5
     # via pydantic
-pydantic-settings==2.16.3
+pydantic-settings==2.16.4
     # via
     #   juniper-data (pyproject.toml)
     #   juniper-service-core
@@ -176,7 +176,7 @@ urllib3==2.8.0
     # via
     #   requests
     #   sentry-sdk
-uvicorn==0.55.0
+uvicorn==0.56.0
     # via juniper-data (pyproject.toml)
 uvloop==0.23.0
     # via uvicorn
