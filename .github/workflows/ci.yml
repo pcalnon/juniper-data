@@ -791,7 +791,7 @@ jobs:
         # step when the file is absent, and a failed upload leaves the job
         # green.
         if: always() && (github.event_name == 'pull_request' || hashFiles('reports/security/bandit.sarif') != '')
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934  # v4.39.5
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3  # v4.39.6
         with:
           sarif_file: reports/security/bandit.sarif
         continue-on-error: ${{ github.event_name != 'pull_request' }}
