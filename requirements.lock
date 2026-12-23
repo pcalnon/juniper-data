@@ -35,11 +35,11 @@ dill==0.4.1
     # via
     #   datasets
     #   multiprocess
-fastapi==0.168.0
+fastapi==0.168.3
     # via
     #   juniper-data (pyproject.toml)
     #   juniper-service-core
-filelock==4.5.3
+filelock==4.7.0
     # via
     #   datasets
     #   huggingface-hub
@@ -59,7 +59,7 @@ httptools==0.9.0
     # via uvicorn
 httpx2==2.18.1
     # via huggingface-hub
-huggingface-hub==2.7.0
+huggingface-hub==2.8.0
     # via datasets
 idna==3.22
     # via
@@ -83,7 +83,7 @@ numpy==2.5.5
     #   juniper-service-core
     #   pandas
     #   yfinance
-opentelemetry-api==1.46.1
+opentelemetry-api==1.46.2
     # via fastapi
 packaging==26.4
     # via
@@ -98,13 +98,13 @@ peewee==4.5.3
     # via yfinance
 pillow==13.0.0
     # via datasets
-platformdirs==4.14.10
+platformdirs==4.16.0
     # via yfinance
-prometheus-client==0.26.0
+prometheus-client==0.27.0
     # via juniper-data (pyproject.toml)
-protobuf==7.37.0
+protobuf==7.37.1
     # via yfinance
-pyarrow==26.0.1
+pyarrow==27.0.0
     # via datasets
 pycparser==3.12
     # via cffi
@@ -130,7 +130,7 @@ python-dotenv==1.2.4
     #   uvicorn
 pytz==2026.6
     # via yfinance
-pyyaml==6.0.4
+pyyaml==6.0.5
     # via
     #   datasets
     #   huggingface-hub
@@ -139,14 +139,14 @@ requests==2.34.2
     # via yfinance
 sentry-sdk==3.1.0
     # via juniper-data (pyproject.toml)
-soupsieve==4.1.5
+soupsieve==4.1.6
     # via beautifulsoup4
-starlette==1.10.0
+starlette==1.11.2
     # via
     #   juniper-data (pyproject.toml)
     #   fastapi
     #   juniper-observability
-tqdm==4.70.1
+tqdm==4.70.2
     # via
     #   datasets
     #   huggingface-hub
@@ -172,11 +172,11 @@ typing-inspection==0.4.5
     #   pydantic-settings
 tzdata==2026.6
     # via python-dateutil
-urllib3==2.8.0
+urllib3==2.8.1
     # via
     #   requests
     #   sentry-sdk
-uvicorn==0.57.0
+uvicorn==0.58.0
     # via juniper-data (pyproject.toml)
 uvloop==0.24.0
     # via uvicorn
@@ -188,5 +188,5 @@ websockets==17.4
     #   yfinance
 xxhash==4.1.0
     # via datasets
-yfinance==1.8.0
+yfinance==1.9.0
     # via juniper-data (pyproject.toml)
