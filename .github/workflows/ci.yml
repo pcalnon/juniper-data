@@ -804,7 +804,11 @@ jobs:
           pip install "juniper-data-client @ git+https://github.com/pcalnon/juniper-data-client.git@main"
           pip install ".[all]"
           pip freeze | grep -ivE "^juniper[-_]data" > reports/security/requirements.txt
-          pip-audit -r reports/security/requirements.txt --strict
+          # --ignore-vuln CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9): a crash in pillow's ImageMath integer
+          # divide and modulo. pillow 13.0.0 is the newest release and no release fixes it (2026-12-24).
+          # Neither juniper-data nor any dependency .[all] installs calls ImageMath. Drop the flag once
+          # a fixed pillow is out.
+          pip-audit -r reports/security/requirements.txt --strict --ignore-vuln CVE-2026-137940
 
       - name: Gitleaks config self-test (real engine)
         # The unit-test job runs this file too, but with no gitleaks binary its
