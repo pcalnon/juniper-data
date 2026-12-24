@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-24
+
+### Changed
+
+- **`juniper-data[api]` installs beside juniper-cascor 0.15.0: the `juniper-service-core` range is `>=0.7.2,<0.9.0`**
+  (was `>=0.7.2,<0.8.0`; juniper-data#577). juniper-cascor 0.15.0 requires `juniper-service-core>=0.8.0,<0.9.0`, so
+  pip refused `juniper-data[api]` 0.18.0 and cascor 0.15.0 in one environment.
+  - juniper-data imports only `enforce_auth_posture` from service-core, and no juniper-data code changed after 0.18.0.
+    With service-core 0.8.0 installed, CI's unit selection gives 2729 passed and 14 skipped, and its integration
+    selection 74 passed (Python 3.13).
+  - The floor and `requirements.lock` stay at 0.7.2, so the image does not change service-core.
+- **The image's dependency lock moved**: 23 of the 61 pins of `requirements.lock`, through #566, #571 and #574. The
+  major version is `pyarrow` 26.0.1 -> 27.0.0. The service stack: `fastapi` 0.165.0 -> 0.168.3, `starlette` 1.10.0 ->
+  1.11.2, `uvicorn` 0.55.0 -> 0.58.0, `uvloop` 0.23.0 -> 0.24.0, `pydantic-settings` 2.16.3 -> 2.16.4, `sentry-sdk`
+  3.0.2 -> 3.1.0 and `prometheus-client` 0.26.0 -> 0.27.0. The data stack: `huggingface-hub` 2.5.0 -> 2.8.0, `yfinance`
+  1.8.0 -> 1.9.0 and `curl-cffi` 0.17.0 -> 0.17.1. The other twelve pins move by a minor or patch version.
+
 ### Fixed
 
 - **The CI/CD docs no longer say the Dependabot secret store lacks `CODECOV_TOKEN`** (#569, finding D18-21 of the
