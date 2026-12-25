@@ -1,6 +1,6 @@
 ---
 # markdownlint configuration for juniper-data
-# Mirrors the shared juniper-ml config (line-length 512, lenient
+# Mirrors the shared juniper-ml config (line-length 1024, lenient
 # ordered-list and emphasis rules). Aligned with the rest of the
 # Juniper ecosystem per
 # juniper-ml/notes/JUNIPER_2026-04-29_JUNIPER-ECOSYSTEM_CI-PIPELINE-ALIGNMENT-PLAN.md.
@@ -9,9 +9,9 @@
 # MD029/ol-prefix: Allow any ordered list prefix style
 ol-prefix: false
 
-# MD013/line-length: Match Juniper ecosystem 512-char line length
+# MD013/line-length: Juniper ecosystem Markdown line length, 1024 characters (code linters stay at 512)
 line-length:
-  line_length: 512
+  line_length: 1024
 
 # MD046/code-block-style: Allow consistent code block style
 code-block-style: consistent
