@@ -32,7 +32,7 @@ RestartSec=5
 
 # Resource limits
 MemoryMax=2G
-CPUQuota=200%%
+CPUQuota=200%
 
 # Security hardening
 NoNewPrivileges=true
