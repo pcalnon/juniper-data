@@ -78,6 +78,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Python ${{ matrix.python-version }}
+        id: setup-python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
@@ -92,9 +93,27 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.cache/pre-commit
-          key: pre-commit-${{ runner.os }}-${{ matrix.python-version }}-${{ hashFiles('.pre-commit-config.yaml') }}
+          # Keyed on the exact interpreter (3.14.11, not 3.14). pre-commit rebuilds every hook environment whose
+          # interpreter path is gone, and an exact key hit is never saved again, so a key on the minor version
+          # kept restoring the previous patch release's environments and rebuilt all of them on every run.
+          key: pre-commit-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('.pre-commit-config.yaml') }}
           restore-keys: |
-            pre-commit-${{ runner.os }}-${{ matrix.python-version }}-
+            pre-commit-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-
+
+      # Building shellcheck-py downloads the shellcheck binary from GitHub's release pages unauthenticated, and
+      # that download is sometimes refused (HTTP 403, juniper-cascor run 52010976874). Environments already built
+      # are kept between attempts, so a retry repeats only the one that failed (same fix as juniper-cascor#839).
+      - name: Install pre-commit hook environments
+        run: |
+          for attempt in 1 2 3; do
+            if pre-commit install-hooks; then
+              exit 0
+            fi
+            echo "::warning::pre-commit install-hooks failed (attempt ${attempt} of 3)"
+            sleep $((attempt * 20))
+          done
+          echo "::error::pre-commit install-hooks failed three times"
+          exit 1
 
       - name: Run pre-commit hooks
         run: |
