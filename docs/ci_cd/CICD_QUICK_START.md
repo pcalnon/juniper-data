@@ -117,7 +117,7 @@ juniper-coverage-gap-map --coverage-json reports/coverage.json --enforce   # pip
 juniper-check-doc-links --exclude templates --exclude history --exclude legacy --exclude pull_requests --exclude releases --exclude analysis --exclude fixes --exclude development --exclude CHANGELOG.md --exclude tmp --cross-repo skip
 
 # 5. The rest of Documentation Links. Pre-commit does not run these.
-pip install "juniper-ci-tools>=0.9.0,<0.10.0"
+pip install "juniper-ci-tools>=0.9.0,<0.12.0"
 juniper-lint-workflow-paths
 juniper-lint-agents-md-version
 juniper-lint-agents-md-header
