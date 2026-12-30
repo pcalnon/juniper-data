@@ -180,7 +180,12 @@ All environment variables use the `JUNIPER_DATA_` prefix and are managed by Pyda
 | `JUNIPER_DATA_HOST` | string | `127.0.0.1` | Listen address |
 | `JUNIPER_DATA_PORT` | int | `8100` | Service port |
 | `JUNIPER_DATA_STORAGE_PATH` | string | `./data/datasets` | Artifact storage directory |
-| `JUNIPER_DATA_LOG_LEVEL` | string | `INFO` | Log level: DEBUG, INFO, WARNING, ERROR, CRITICAL |
+| `JUNIPER_DATA_LOG_LEVEL` | string | `INFO` | Log level, any case: TRACE, VERBOSE, DEBUG, INFO, STATUS, AUDIT, WARNING, ERROR, CRITICAL, FATAL. An unknown name stops startup |
+| `JUNIPER_DATA_LOG_FORMAT` | string | `text` | `text` or `json` |
+| `JUNIPER_DATA_LOG_MODE` | string | by context | `12factor` (stdout only) or `custom` (a per-process file and the console); see [Logging](#logging) |
+| `JUNIPER_DATA_LOG_DIR` | path | `$XDG_STATE_HOME/juniper/data/logs` | Custom mode's directory |
+| `JUNIPER_DATA_LOG_FILE` | string | `data.{pid}.log` | Custom mode's file name; it must contain `{pid}` |
+| `JUNIPER_DATA_LOG_CONSOLE` | bool | `true` | Custom mode also writes the console |
 
 #### Security Settings
 
@@ -1886,11 +1891,28 @@ Enabled via `JUNIPER_DATA_METRICS_ENABLED=true`. Exposed at `/metrics`.
 | `juniper_data_datasets_cached` | Gauge | -- |
 | `juniper_data_build` | Info | version, python_version |
 
-### Structured Logging
+### Logging
 
-- `JuniperJsonFormatter` outputs structured JSON (timestamp, level, logger, message, service, request_id)
-- Configurable via `JUNIPER_DATA_LOG_FORMAT` (`text` or `json`)
-- Log levels: TRACE, VERBOSE, DEBUG, INFO, WARNING, ERROR, CRITICAL, FATAL
+The app's lifespan sets logging up through juniper-observability's `configure_logging`, which runs on juniper-logging.
+Its first record names the mode, format, level, directory and file it chose.
+
+- **Modes** (`JUNIPER_DATA_LOG_MODE`). `12factor` writes every record as one line to stdout and opens no file.
+  `custom` writes the process's own file, `data.<pid>.log`, in `JUNIPER_DATA_LOG_DIR` (default
+  `$XDG_STATE_HOME/juniper/data/logs`, on macOS `~/Library/Logs/Juniper/data`), and the console unless
+  `JUNIPER_DATA_LOG_CONSOLE=false`. Unset, the mode is `12factor` in a container, under Kubernetes or under systemd,
+  and `custom` elsewhere. The image therefore logs to stdout only. A log directory inside the interpreter's prefix,
+  site-packages or a system temp directory is refused.
+- **Levels**: TRACE (1), VERBOSE (5), DEBUG (10), INFO (20), STATUS (22), AUDIT (25), WARNING (30), ERROR (40),
+  CRITICAL (50), FATAL (60), in any case. An unknown name, such as `WARN`, stops startup; it is never read as INFO.
+- **Format** (`JUNIPER_DATA_LOG_FORMAT`): `text`, or `json` for one object per record through `JuniperJsonFormatter`
+  (timestamp, level, logger, message, service, the call site and `request_id`). Timestamps are ISO 8601 UTC with
+  milliseconds in both.
+- **Precedence**, highest first: `--log-level` (or a `Settings(log_level=...)` argument), `JUNIPER_DATA_LOG_<PARAM>`,
+  `JUNIPER_LOG_<PARAM>`, juniper-logging's default. `<PARAM>` is `LEVEL`, `FORMAT`, `MODE`, `DIR`, `FILE` or
+  `CONSOLE`. `JUNIPER_DATA_LOG_LEVEL` and `JUNIPER_DATA_LOG_FORMAT` may also come from `.env`. An empty variable is
+  unset. juniper-data has no logging config file.
+- **uvicorn's own loggers** (`uvicorn.error`, `uvicorn.access`) get the same level from `python -m juniper_data`, but
+  keep uvicorn's handlers and line format: their records go to the terminal, not to the log file, and are not JSON.
 
 ### Sentry Integration
 
@@ -1942,7 +1964,7 @@ What still observes the process:
 |---------|--------|---------|
 | Prometheus (`PrometheusMiddleware`, `/metrics`) | `JUNIPER_DATA_METRICS_ENABLED` | `false` |
 | Sentry (`configure_sentry` in the app lifespan) | `JUNIPER_DATA_SENTRY_DSN` | unset (`sentry_traces_sample_rate` default `0.1`) |
-| Logs and `X-Request-ID` | `JUNIPER_DATA_LOG_FORMAT`, `JUNIPER_DATA_LOG_LEVEL` | `text` / `INFO` |
+| Logs and `X-Request-ID` | `JUNIPER_DATA_LOG_FORMAT`, `JUNIPER_DATA_LOG_LEVEL`, `JUNIPER_DATA_LOG_MODE` | `text` / `INFO` / by context |
 
 The 0.142 lock records `opentelemetry-api` (`# via fastapi`) and does not install `opentelemetry-sdk` or the `fastapi[opentelemetry]` / `fastapi[standard]` extras. That API package is not an exporter.
 

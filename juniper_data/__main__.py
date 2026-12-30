@@ -1,6 +1,7 @@
 """Entry point for running the JuniperData API with uvicorn."""
 
 import argparse
+import os
 import sys
 
 
@@ -12,7 +13,16 @@ def main() -> int:
         print("Error: uvicorn not installed. Install with: pip install 'juniper-data[api]'")
         return 1
 
+    from juniper_logging import INFO, LEVELS, level_number, resolve
+
     from juniper_data.api.settings import Settings
+
+    def _level_name(value: str) -> str:
+        try:
+            level_number(value)
+        except ValueError as exc:  # a usage error, exit status 2, that lists the table
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+        return value.strip().upper()
 
     parser = argparse.ArgumentParser(
         description="Run the JuniperData API server",
@@ -38,10 +48,10 @@ def main() -> int:
     )
     parser.add_argument(
         "--log-level",
-        type=str,
-        choices=["TRACE", "VERBOSE", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL", "FATAL"],
+        type=_level_name,
         default=None,
-        help="Logging level",
+        metavar="LEVEL",
+        help=f"Logging level, any case: {', '.join(LEVELS)} (default: JUNIPER_DATA_LOG_LEVEL, then JUNIPER_LOG_LEVEL, then INFO)",
     )
     parser.add_argument(
         "--reload",
@@ -55,13 +65,16 @@ def main() -> int:
 
     host = args.host if args.host is not None else settings.host
     port = args.port if args.port is not None else settings.port
-    log_level_source = args.log_level if args.log_level is not None else settings.log_level
-    log_level = log_level_source.lower()
-
     if args.storage_path is not None:
-        import os
-
         os.environ["JUNIPER_DATA_STORAGE_PATH"] = args.storage_path
+    if args.log_level is not None:
+        # The app is built by a factory, in a child process under --reload, so the flag travels as the
+        # application's variable: the app's Settings reads it and hands it to configure_logging.
+        os.environ["JUNIPER_DATA_LOG_LEVEL"] = args.log_level
+
+    # uvicorn's own loggers get the level the app's logging resolves (flag, JUNIPER_DATA_LOG_LEVEL,
+    # JUNIPER_LOG_LEVEL, INFO), as a number: uvicorn knows only six of the table's names.
+    log_level = resolve("level", app="data", object_value=args.log_level or settings.log_level, project_constant=INFO, parse=level_number).value
 
     uvicorn.run(
         "juniper_data.api.app:get_app",

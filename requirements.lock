@@ -66,9 +66,15 @@ idna==3.22
     #   anyio
     #   httpx2
     #   requests
+juniper-config-tools==0.1.2
+    # via juniper-logging
+juniper-logging==0.1.2
+    # via
+    #   juniper-data (pyproject.toml)
+    #   juniper-observability
 juniper-model-core==0.3.2
     # via juniper-service-core
-juniper-observability==0.4.4
+juniper-observability==0.5.0
     # via juniper-data (pyproject.toml)
 juniper-service-core==0.7.2
     # via juniper-data (pyproject.toml)

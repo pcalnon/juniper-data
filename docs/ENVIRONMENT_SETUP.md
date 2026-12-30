@@ -276,7 +276,8 @@ export JUNIPER_DATA_STORAGE_PATH=/path/to/datasets
 | `JUNIPER_DATA_HOST` | string | `127.0.0.1` | Listen address |
 | `JUNIPER_DATA_PORT` | int | `8100` | Service port |
 | `JUNIPER_DATA_STORAGE_PATH` | string | `./data/datasets` | Dataset artifact storage directory |
-| `JUNIPER_DATA_LOG_LEVEL` | string | `INFO` | Log verbosity (DEBUG, INFO, WARNING, ERROR) |
+| `JUNIPER_DATA_LOG_LEVEL` | string | `INFO` | Log verbosity: TRACE, VERBOSE, DEBUG, INFO, STATUS, AUDIT, WARNING, ERROR, CRITICAL, FATAL |
+| `JUNIPER_DATA_LOG_MODE` | string | by context | `12factor` (stdout only; the default in a container) or `custom` (a per-process file under `JUNIPER_DATA_LOG_DIR`, and the console) |
 
 ### Security Configuration
 

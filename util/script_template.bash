@@ -97,8 +97,6 @@ export TEST_DIR="${PROJ_DIR}/${TEST_DIR_NAME}"
 #######################################################################################################################################################################################
 # Define the Script Environment File Constants
 #######################################################################################################################################################################################
-# CONF_FILE_NAME="logging_config.yaml"
-# CONF_FILE="${CONF_DIR}/${CONF_FILE_NAME}"
 GET_FILENAMES_SCRIPT_NAME="get_module_filenames.bash"
 export GET_FILENAMES_SCRIPT="${UTIL_DIR}/${GET_FILENAMES_SCRIPT_NAME}"
 GET_SOURCETREE_SCRIPT_NAME="source_tree.bash"

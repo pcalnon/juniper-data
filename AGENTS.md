@@ -335,7 +335,7 @@ All configuration uses the `JUNIPER_DATA_` environment variable prefix (via Pyda
 | `JUNIPER_DATA_HOST` | str | `127.0.0.1` | API server bind host |
 | `JUNIPER_DATA_PORT` | int | `8100` | API server bind port |
 | `JUNIPER_DATA_STORAGE_PATH` | str | `./data/datasets` | Local storage directory |
-| `JUNIPER_DATA_LOG_LEVEL` | str | `INFO` | Logging level |
+| `JUNIPER_DATA_LOG_LEVEL` | str | `INFO` | Level; modes: docs/REFERENCE.md § Logging |
 | `JUNIPER_DATA_LOG_FORMAT` | str | `text` | Log format (`text` or `json`) |
 | `JUNIPER_DATA_CORS_ORIGINS` | list | `[]` | Allowed CORS origins |
 | `JUNIPER_DATA_API_KEYS` | str | `None` | Comma-separated API keys (disabled if unset) |

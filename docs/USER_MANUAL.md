@@ -82,7 +82,7 @@ python -m juniper_data --help
 | `--host` | `127.0.0.1` | Listen address |
 | `--port` | `8100` | Service port |
 | `--storage-path` | `./data/datasets` | Dataset storage directory |
-| `--log-level` | `INFO` | Log verbosity |
+| `--log-level` | `INFO` | Log verbosity: any of TRACE, VERBOSE, DEBUG, INFO, STATUS, AUDIT, WARNING, ERROR, CRITICAL, FATAL, in any case. It outranks `JUNIPER_DATA_LOG_LEVEL` |
 | `--reload` | *(off)* | Auto-reload on code changes |
 
 ### Quick Verification
@@ -554,7 +554,8 @@ Settings are managed by Pydantic `BaseSettings` in `juniper_data/api/settings.py
 | `JUNIPER_DATA_HOST` | string | `127.0.0.1` | Listen address |
 | `JUNIPER_DATA_PORT` | int | `8100` | Service port |
 | `JUNIPER_DATA_STORAGE_PATH` | string | `./data/datasets` | Dataset artifact storage |
-| `JUNIPER_DATA_LOG_LEVEL` | string | `INFO` | Log verbosity |
+| `JUNIPER_DATA_LOG_LEVEL` | string | `INFO` | Log verbosity (the `--log-level` names) |
+| `JUNIPER_DATA_LOG_MODE` | string | by context | `12factor` (stdout only) or `custom` (a per-process file and the console); REFERENCE.md § Logging |
 | `JUNIPER_DATA_API_KEYS` | JSON list | *(none)* | API key list for auth |
 | `JUNIPER_DATA_RATE_LIMIT_ENABLED` | bool | `false` | Enable rate limiting |
 | `JUNIPER_DATA_RATE_LIMIT_REQUESTS_PER_MINUTE` | int | `60` | Rate limit threshold |

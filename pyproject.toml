@@ -104,7 +104,17 @@ api = [
     # init options, so 0.4.2 raises ``TypeError`` there at startup when a DSN
     # is set, and the lock resolves 3.x (R15 of juniper-ml's R-OBS-SC-2
     # follow-ups).
-    "juniper-observability>=0.4.3",
+    # Floor 0.5.0, ceiling <0.6.0 (juniper-ml logging plan, PR 3.2): 0.5.0's
+    # ``configure_logging`` runs on juniper-logging, so the two modes, the
+    # whole level table and the shared line format come from there, and
+    # ``api/app.py`` passes it ``None`` for a setting nobody set. 0.5.0 also
+    # raises on an unknown level or format, where 0.4.x read INFO and text.
+    "juniper-observability>=0.5.0,<0.6.0",
+    # Direct since PR 3.2: ``__main__`` resolves the level it hands uvicorn with
+    # ``juniper_logging.resolve``, ``Settings`` checks a level name against its
+    # table, and the LR-33 test takes its cases from ``juniper_logging.testing``.
+    # <0.3.0 admits 0.2.0, whose only change is which mode an unset mode means.
+    "juniper-logging>=0.1.1,<0.3.0",
     # SEC-F01 / HO-2 (per-service adoption wave): boot-time auth-posture
     # self-check. The API lifespan calls enforce_auth_posture with the
     # resolved api_keys beside the startup banner, so an empty/blank
@@ -127,7 +137,10 @@ api = [
     # Ceiling <0.9.0 (0.18.1, 2026-12-24; juniper-data#577): juniper-cascor
     # 0.15.0 requires >=0.8.0,<0.9.0, so under <0.8.0 no environment could
     # hold both. The floor and the lock stay at 0.7.2.
-    "juniper-service-core>=0.7.2,<0.9.0",
+    # Ceiling <0.10.0 (juniper-ml logging plan, PR 3.2): 0.9.0 takes its
+    # AUDIT level from juniper-logging, which juniper-observability 0.5.0
+    # installs. juniper-data still imports only enforce_auth_posture.
+    "juniper-service-core>=0.7.2,<0.10.0",
 ]
 test = [
     "pytest>=7.0.0",

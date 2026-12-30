@@ -49,6 +49,20 @@ def _disable_settings_env_file_for_tests():
         pass
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _log_to_stdout_only_in_tests():
+    """Pin logging to 12-factor mode so a test that runs the app's lifespan opens no log file.
+
+    Unset, the mode defaults to ``custom`` outside a container, and the
+    lifespan would then write ``data.<pid>.log`` under the developer's
+    ``$XDG_STATE_HOME``. A test of the mode itself sets the variable in the
+    child process it starts.
+    """
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setenv("JUNIPER_DATA_LOG_MODE", "12factor")
+        yield
+
+
 @pytest.fixture
 def default_spiral_params() -> SpiralParams:
     """Default spiral parameters for testing."""
