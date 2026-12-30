@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **`GET /v1/health/live` no longer returns an exception's text** (security audit finding SEC-F35; CodeQL
+  `py/stack-trace-exposure`). The route answers without authentication, and its 503 body carried `str(exc)`: for a
+  missing storage directory, the configured path. The body now says `storage path is not a directory`, or, when the
+  tick raises, `liveness tick raised an exception; see the service log`. The path and the exception go to the log.
+  Status codes and the body's keys are unchanged.
+
 ## [0.19.0] - 2026-12-30
 
 ### Changed
