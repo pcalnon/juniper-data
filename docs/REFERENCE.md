@@ -1233,7 +1233,8 @@ juniper-data/
 ├── scripts/                        # Coverage gate and systemd service files
 │   ├── check_module_coverage.py    # Pre-push coverage hook (80% aggregate; warns below 85% per module)
 │   ├── juniper-data-ctl            # systemd user-service management CLI
-│   └── juniper-data.service        # systemd user-service unit
+│   ├── juniper-data.service        # systemd user unit
+│   └── juniper-data@.service       # systemd system unit; logs to /var/log/juniper
 ├── notes/                          # Development notes, procedures, roadmaps
 ├── conf/                           # Shell and logging configuration files
 ├── util/                           # Bash utility scripts (40+ scripts)
@@ -1902,6 +1903,11 @@ Its first record names the mode, format, level, directory and file it chose.
   `JUNIPER_DATA_LOG_CONSOLE=false`. Unset, the mode is `12factor` in a container, under Kubernetes or under systemd,
   and `custom` elsewhere. The image therefore logs to stdout only. A log directory inside the interpreter's prefix,
   site-packages or a system temp directory is refused.
+- **systemd units.** `scripts/juniper-data.service` is a user unit: it runs in `12factor` mode and the journal keeps its records
+  (`journalctl --user -u juniper-data`). `scripts/juniper-data@.service` is a system unit whose instance is the account it runs as
+  (`juniper-data@alice`); it appends stdout and stderr to `/var/log/juniper/juniper-data.log`. Create that directory before the first
+  start, as the unit's header shows: systemd opens the file before it creates `LogsDirectory`, and the start fails with status
+  `209/STDOUT` otherwise. Nothing rotates the file. Both units set `JUNIPER_DATA_LOG_MODE`; a value in `.env` overrides it.
 - **Levels**: TRACE (1), VERBOSE (5), DEBUG (10), INFO (20), STATUS (22), AUDIT (25), WARNING (30), ERROR (40),
   CRITICAL (50), FATAL (60), in any case. An unknown name, such as `WARN`, stops startup; it is never read as INFO.
 - **Format** (`JUNIPER_DATA_LOG_FORMAT`): `text`, or `json` for one object per record through `JuniperJsonFormatter`
