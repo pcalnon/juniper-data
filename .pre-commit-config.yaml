@@ -207,7 +207,7 @@ repos:
         name: Validate documentation links
         entry: juniper-check-doc-links
         language: python
-        additional_dependencies: ["juniper-doc-tools>=0.1.1,<0.2.0"]
+        additional_dependencies: ["juniper-doc-tools>=0.1.1,<0.3.0"]
         args:
           - --exclude
           - templates
