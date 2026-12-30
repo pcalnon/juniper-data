@@ -27,7 +27,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "juniper-data"
-version = "0.19.0"
+version = "0.19.1"
 description = "Dataset generation and management service for the Juniper ecosystem"
 readme = "README.md"
 license = { text = "MIT" }
@@ -114,7 +114,12 @@ api = [
     # ``juniper_logging.resolve``, ``Settings`` checks a level name against its
     # table, and the LR-33 test takes its cases from ``juniper_logging.testing``.
     # <0.3.0 admits 0.2.0, whose only change is which mode an unset mode means.
-    "juniper-logging>=0.1.1,<0.3.0",
+    # Floor 0.2.1 (0.19.1), the security patch (SEC-F35): in 12-factor mode a
+    # text record escapes every line break it carries, so a logged request
+    # string cannot forge a second record; 0.2.0 and earlier escaped only a
+    # line feed. It needs juniper-observability 0.5.1 and, of the 0.9 line,
+    # juniper-service-core 0.9.1; earlier ones cap <0.2.0, so pip moves them.
+    "juniper-logging>=0.2.1,<0.3.0",
     # SEC-F01 / HO-2 (per-service adoption wave): boot-time auth-posture
     # self-check. The API lifespan calls enforce_auth_posture with the
     # resolved api_keys beside the startup banner, so an empty/blank
