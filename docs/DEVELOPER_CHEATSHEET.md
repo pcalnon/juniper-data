@@ -83,8 +83,9 @@ All use `JUNIPER_DATA_` prefix (pydantic-settings in `juniper_data/api/settings.
 | `JUNIPER_DATA_HOST`                           | `127.0.0.1`       | Listen address                                |
 | `JUNIPER_DATA_PORT`                           | `8100`            | Service port                                  |
 | `JUNIPER_DATA_STORAGE_PATH`                   | `./data/datasets` | Artifact storage directory                    |
-| `JUNIPER_DATA_LOG_LEVEL`                      | `INFO`            | DEBUG, INFO, WARNING, ERROR, CRITICAL         |
+| `JUNIPER_DATA_LOG_LEVEL`                      | `INFO`            | TRACE to FATAL, any case (REFERENCE.md § Logging) |
 | `JUNIPER_DATA_LOG_FORMAT`                     | `text`            | `text` or `json` (structured JSON logging)    |
+| `JUNIPER_DATA_LOG_MODE`                       | by context        | `12factor` (stdout) or `custom` (file + console) |
 | `JUNIPER_DATA_API_KEYS`                       | *(none)*          | Comma-separated API keys; unset = open access |
 | `JUNIPER_DATA_RATE_LIMIT_ENABLED`             | `true`            | Enable rate limiting                          |
 | `JUNIPER_DATA_RATE_LIMIT_REQUESTS_PER_MINUTE` | `60`              | Max requests **per window** per client        |

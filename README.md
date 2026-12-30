@@ -100,7 +100,7 @@ the Docker `_FILE` secret convention. The most common knobs (full surface in
 | `JUNIPER_DATA_HOST` / `JUNIPER_DATA_PORT` | `127.0.0.1` / `8100` | Bind address / port (`0.0.0.0` under Docker). |
 | `JUNIPER_DATA_STORAGE_PATH` | `./data/datasets` | Where persisted dataset artifacts live. |
 | `JUNIPER_DATA_API_KEYS` | _(unset)_ | CSV / JSON-array of `X-API-Key` values; auth is disabled when unset. |
-| `JUNIPER_DATA_LOG_LEVEL` / `_LOG_FORMAT` | `INFO` / `text` | Verbosity / `text` or `json`. |
+| `JUNIPER_DATA_LOG_LEVEL` / `_LOG_FORMAT` / `_LOG_MODE` | `INFO` / `text` / by context | Verbosity (TRACE to FATAL) / `text` or `json` / `12factor` (stdout only) or `custom` (a per-process file). See `docs/REFERENCE.md` § Logging. |
 | `JUNIPER_DATA_METRICS_ENABLED` | `false` | Expose `/metrics` for Prometheus (IP-gated). |
 
 ## Docker

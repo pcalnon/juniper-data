@@ -2,9 +2,9 @@
 #    uv pip compile pyproject.toml --extra api --extra observability --extra mnist --extra equities -o requirements.lock
 annotated-doc==0.0.7
     # via fastapi
-annotated-types==0.8.0
+annotated-types==0.9.0
     # via pydantic
-anyio==4.16.0
+anyio==4.17.0
     # via
     #   fastapi
     #   httpx2
@@ -27,7 +27,7 @@ click==8.5.1
     # via
     #   huggingface-hub
     #   uvicorn
-curl-cffi==0.17.1
+curl-cffi==0.18.0
     # via yfinance
 datasets==5.2.0
     # via juniper-data (pyproject.toml)
@@ -35,7 +35,7 @@ dill==0.4.1
     # via
     #   datasets
     #   multiprocess
-fastapi==0.168.3
+fastapi==0.170.4
     # via
     #   juniper-data (pyproject.toml)
     #   juniper-service-core
@@ -53,11 +53,11 @@ h11==0.16.0
     #   uvicorn
 hf-xet==1.8.2
     # via huggingface-hub
-httpcore2==2.18.1
+httpcore2==2.18.4
     # via httpx2
 httptools==0.9.0
     # via uvicorn
-httpx2==2.18.1
+httpx2==2.18.4
     # via huggingface-hub
 huggingface-hub==2.8.0
     # via datasets
@@ -66,17 +66,24 @@ idna==3.22
     #   anyio
     #   httpx2
     #   requests
+juniper-config-tools==0.1.2
+    # via juniper-logging
+juniper-logging==0.1.2
+    # via
+    #   juniper-data (pyproject.toml)
+    #   juniper-observability
+    #   juniper-service-core
 juniper-model-core==0.3.2
     # via juniper-service-core
-juniper-observability==0.4.4
+juniper-observability==0.5.0
     # via juniper-data (pyproject.toml)
-juniper-service-core==0.7.2
+juniper-service-core==0.9.0
     # via juniper-data (pyproject.toml)
 lxml==6.2.1
     # via yfinance
 multiprocess==0.70.19
     # via datasets
-numpy==2.5.5
+numpy==2.6.0
     # via
     #   juniper-data (pyproject.toml)
     #   datasets
@@ -94,7 +101,7 @@ pandas==3.1.2
     #   juniper-data (pyproject.toml)
     #   datasets
     #   yfinance
-peewee==4.5.3
+peewee==4.5.5
     # via yfinance
 pillow==13.0.0
     # via datasets
@@ -123,7 +130,7 @@ pydantic-settings==2.16.4
     #   juniper-service-core
 python-dateutil==4.0.0
     # via pandas
-python-dotenv==1.2.4
+python-dotenv==1.2.5
     # via
     #   juniper-data (pyproject.toml)
     #   pydantic-settings

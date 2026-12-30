@@ -88,7 +88,6 @@ USER juniper
 ENV JUNIPER_DATA_HOST=0.0.0.0
 ENV JUNIPER_DATA_PORT=8100
 ENV JUNIPER_DATA_STORAGE_PATH=/app/data/datasets
-ENV JUNIPER_DATA_LOG_LEVEL=INFO
 
 # Hugging Face cache home for the MNIST / Fashion-MNIST generator. First
 # generation downloads the dataset from the Hub into this directory; placing

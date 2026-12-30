@@ -474,6 +474,17 @@ jobs:
           # what keeps this from passing on an empty wheel.
           python -c "import glob, zipfile; whl = glob.glob('dist/*.whl')[0]; bad = [n for n in zipfile.ZipFile(whl).namelist() if 'tests' in n.split('/')[:-1]]; assert not bad, f'{len(bad)} test-suite members in the wheel, e.g. {bad[:3]} - check the exclude in [tool.setuptools.packages.find]'; print('OK: no tests/ member in', whl)"
 
+      # Logging plan PR 3.2 (LR-33, LR-73): the precedence table runs against the wheel just built, installed
+      # into its own environment with its [api] dependencies, and the script fails unless the juniper_data it
+      # imports is the one in site-packages.
+      - name: Run the logging precedence table against the built wheel
+        run: |
+          python -m venv "${RUNNER_TEMP}/wheel-venv"
+          "${RUNNER_TEMP}/wheel-venv/bin/python" -m pip install --upgrade "pip>=26.1.1"
+          "${RUNNER_TEMP}/wheel-venv/bin/pip" install "$(ls dist/*.whl)[api]" pytest
+          cd "${RUNNER_TEMP}"
+          JUNIPER_DATA_TEST_WHEEL=1 "${RUNNER_TEMP}/wheel-venv/bin/python" "${GITHUB_WORKSPACE}/juniper_data/tests/unit/test_logging_precedence.py"
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
