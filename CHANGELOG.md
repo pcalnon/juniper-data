@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-30
+
 ### Changed
 
 - **Logging runs on juniper-logging, through juniper-observability 0.5.0** (PR 3.2 of juniper-ml's logging plan,
