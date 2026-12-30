@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-30
+
 ### Security
 
 - **`GET /v1/health/live` no longer returns an exception's text** (security audit finding SEC-F35; CodeQL
@@ -14,6 +16,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   missing storage directory, the configured path. The body now says `storage path is not a directory`, or, when the
   tick raises, `liveness tick raised an exception; see the service log`. The path and the exception go to the log.
   Status codes and the body's keys are unchanged.
+- **`juniper-data[api]` floors `juniper-logging>=0.2.1`** (was `>=0.1.1`; security audit finding SEC-F35, CodeQL
+  `py/log-injection`), and the image runs it. In 12-factor mode, the default in a container, the service's text console
+  wrote a carriage return, U+2028 or one of seven other line breaks in a logged string as it was, so a caller could
+  write what reads as a second record; only a line feed was escaped. juniper-logging 0.2.1 escapes all ten.
+  - The floor brings juniper-logging 0.2.0's one change too: an unset mode is `12factor` under systemd only when
+    `JOURNAL_STREAM` names the process's own stdout or stderr. `scripts/juniper-data.service` logs to the journal, so it
+    stays `12factor`, as containers do. A process that only inherited `INVOCATION_ID` (an IDE terminal, an agent
+    session, a `nohup` launch) is now `custom` and also writes `data.<pid>.log`; `JUNIPER_DATA_LOG_MODE=12factor` keeps
+    it to stdout.
+  - pip moves `juniper-observability` to 0.5.1 with it, and `juniper-service-core` 0.9.0 to 0.9.1: the versions before
+    them cap `juniper-logging<0.2.0`.
+  - `requirements.lock` moves those three pins and no other: `juniper-logging` 0.1.2 -> 0.2.1,
+    `juniper-observability` 0.5.0 -> 0.5.1 and `juniper-service-core` 0.9.0 -> 0.9.1.
 
 ## [0.19.0] - 2026-12-30
 
