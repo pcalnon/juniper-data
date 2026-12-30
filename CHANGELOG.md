@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   juniper-logging would pick. It also sets `JUNIPER_DATA_LOG_DIR` to the checkout's `logs/`, which its sandbox can write, for
   a `.env` that asks for `custom`, and starts when `logs/` does not exist. Copy the unit again to get this.
 
+### Security
+
+- **`GET /v1/health/ready` no longer returns the storage path** (security audit finding SEC-F35). The route answers
+  without authentication. The storage dependency's `message` is now `<n> datasets`, or `storage path not found or not a
+  directory` with the 503, and that case logs the path at WARNING. Status codes and the body's keys are unchanged.
+
 ## [0.19.1] - 2026-12-30
 
 ### Security

@@ -226,13 +226,13 @@ async def readiness_probe(request: Request, response: Response) -> ReadinessResp
         DependencyStatus(
             name="Dataset Storage",
             status="healthy",
-            message=f"{storage_path} ({dataset_count} datasets)",
+            message=f"{dataset_count} datasets",
         )
         if is_dir
         else DependencyStatus(
             name="Dataset Storage",
             status="unhealthy",
-            message=f"{storage_path} not found or not a directory",
+            message="storage path not found or not a directory",
         )
     )
 
@@ -240,6 +240,8 @@ async def readiness_probe(request: Request, response: Response) -> ReadinessResp
     if storage_dep.status == "healthy":
         overall = "ready"
     else:
+        # The route answers without authentication: the path goes to the log, not the body.
+        logger.warning("Readiness: storage path %s not found or not a directory", storage_path)
         overall = "not_ready"
         response.status_code = 503
 

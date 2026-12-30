@@ -117,9 +117,9 @@ class TestEnhancedReadinessEndpoint:
         (storage / "test2.npz").touch()
         response = client.get("/v1/health/ready")
         body = response.json()
-        assert "2 datasets" in body["dependencies"]["storage"]["message"]
+        assert body["dependencies"]["storage"]["message"] == "2 datasets"
 
-    def test_readiness_503_when_required_dep_unhealthy(self, monkeypatch):
+    def test_readiness_503_when_required_dep_unhealthy(self, monkeypatch, caplog):
         """R1.2 / seed-02: missing storage → 503 + status="not_ready" so LBs shed traffic."""
         monkeypatch.setenv("JUNIPER_DATA_STORAGE_PATH", "/nonexistent/path/datasets")
         settings = Settings(storage_path="/nonexistent/path/datasets")
@@ -132,6 +132,8 @@ class TestEnhancedReadinessEndpoint:
         assert body["status"] == "not_ready"
         assert body["dependencies"]["storage"]["status"] == "unhealthy"
         assert "not found" in body["dependencies"]["storage"]["message"]
+        assert "/nonexistent" not in response.text
+        assert "/nonexistent/path/datasets" in caplog.text
 
     def test_readiness_probe_cache_reuses_count_within_ttl(self, client, test_settings, tmp_path):
         """PERF-JD-01: a second readiness probe within the cache window must
