@@ -386,7 +386,7 @@ class _NoFreeInodes:
         return getattr(os, name)
 
     @staticmethod
-    def open(path: str | os.PathLike[str], flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+    def open(path: str | os.PathLike[str], flags: int, mode: int = 0o600, *, dir_fd: int | None = None) -> int:
         if flags & os.O_CREAT and not _entry_exists(path, dir_fd):
             raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), os.fspath(path))
         return os.open(path, flags, mode, dir_fd=dir_fd)
@@ -1404,6 +1404,7 @@ class TestConditionalWriteIsAtomic:
         order = _OrderProbingLock(store, "guarded")
         monkeypatch.setattr(store, "_version_lock", order)
         held_inside: list[bool] = []
+        phases: dict[str, list[tuple[bool, bool]]] = {}
         if taker == "save_versioned":
             # A create writes under the locks only in its commit; its staging holds neither.
             phases = _probe_create_phases(store, monkeypatch)
@@ -1442,7 +1443,8 @@ class TestLockStripes:
         client, store = localfs
         before = sorted(store.base_path.rglob("*"))
         absent = ["absent-0000", "absent-0001", "absent-0002"]
-        assert client.delete(f"/v1/datasets/{absent[0]}").status_code == 404
+        deleted = client.delete(f"/v1/datasets/{absent[0]}")
+        assert deleted.status_code == 404
         assert client.post("/v1/datasets/batch-delete", json={"dataset_ids": absent}).json()["not_found"] == absent
         assert client.patch("/v1/datasets/batch-tags", json={"dataset_ids": absent, "add_tags": ["x"]}).json()["not_found"] == absent
         assert client.patch(f"/v1/datasets/{absent[1]}/tags", json={"add_tags": ["x"]}).status_code == 404
@@ -1908,12 +1910,14 @@ class TestAccessRecordingNeverBlocksTheLoop:
     def test_reads_are_answered_when_the_recorder_cannot_start_a_thread(self, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
         # At a thread limit the access is lost, and logged; the read was fine and must not become a 500.
         class _NoThreads:
-            def __init__(self, **_options: object) -> None: ...
+            def __init__(self, **_options: object) -> None:
+                """Takes what ``ThreadPoolExecutor`` takes."""
 
             def submit(self, *_call: object) -> None:
                 raise RuntimeError("can't start new thread")
 
-            def shutdown(self, wait: bool = True) -> None: ...
+            def shutdown(self, wait: bool = True) -> None:
+                """Nothing was started."""
 
         dataset_id = _create(client)
         datasets.shutdown_access_recorder()

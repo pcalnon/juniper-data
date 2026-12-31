@@ -164,7 +164,7 @@ class LocalFSDatasetStore(DatasetStore):
         try:
             os.mkdir(LOCK_DIR_NAME, 0o700, dir_fd=root)
         except FileExistsError:
-            pass
+            pass  # made by an earlier run, or is not a directory: opening it below tells
         except OSError as exc:
             if exc.errno not in _LOCK_ENTRY_UNAVAILABLE:
                 raise
