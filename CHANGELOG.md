@@ -9,6 +9,1065 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`scripts/juniper-data@.service`, a systemd system unit** (PR 4.3 of juniper-ml's
+  `notes/JUNIPER_2026-12-26_JUNIPER-ECOSYSTEM_LOGGING-IMPLEMENTATION-PLAN.md`; LR-04, LR-C4). It appends stdout and stderr
+  to `/var/log/juniper/juniper-data.log`; the instance is the account it runs as. Create `/var/log/juniper` first, as its header
+  shows: systemd opens the file before it creates `LogsDirectory`. `test_systemd_units.py` checks both units with
+  `systemd-analyze verify`.
+
+### Changed
+
+- **`scripts/juniper-data.service` names its log mode, `JUNIPER_DATA_LOG_MODE=12factor`**, so its records go to the journal whatever
+  juniper-logging would pick. It also sets `JUNIPER_DATA_LOG_DIR` to the checkout's `logs/`, which its sandbox can write, for
+  a `.env` that asks for `custom`, and starts when `logs/` does not exist. Copy the unit again to get this.
+
+### Fixed
+
+- **`POST /v1/datasets` can no longer save inside a conditional `PATCH`'s window.** 0.17.0 made every
+  route that edits or deletes a dataset take `update_tags`' two locks, but a create did not:
+  `save_versioned` never took the cross-process file lock, and took `_version_lock` only for a named
+  dataset. So a create could land between a conditional `PATCH .../tags`' passed check and its write, and
+  the `PATCH` then wrote its stale copy over it. Two creates of one id also both saved, so the later one
+  replaced a create already answered `201`.
+  - `POST /v1/datasets` and batch-create now check again, under both locks, that the dataset is absent. A
+    create that finds it there writes nothing and answers with the stored dataset, as a cache hit does.
+  - **A create holds the locks only to commit.** On LocalFS it compresses and writes its artifact to a
+    temporary file first, outside the locks (`stage_save`). A store that stages nothing (every store but
+    LocalFS) saves whole under them.
+  - **Scope.** The guarantee holds across processes on one host with LocalFS, and within one process with
+    the Redis and Postgres stores. It does not hold for `CachedDatasetStore`, whose cache fills write
+    without either lock; the service wires LocalFS.
+  - **The cost.** `_version_lock` is process-global: a delete, each dataset of a batch-tags and a create's
+    commit each hold it, and every other lock taker in the process waits that long. For a named create that
+    includes the listing that allocates its version, which reads every dataset's metadata unless it is
+    cached.
+- **A read no longer stalls the service while a writer holds the store's lock.** Every
+  `GET /v1/datasets/{dataset_id}` and artifact download records an access, and `record_access` ran on the
+  event loop, waiting for `_version_lock` and the file lock. A named create held `_version_lock` for its
+  whole save, so a read during one stalled every request, `/v1/health` included, for seconds with a large
+  dataset. A read now hands its access to a thread of its own and answers without waiting.
+  - `GET /{dataset_id}/access` waits for the accesses already handed over, so it counts every read answered
+    before it. A recording that fails is logged by type only.
+- **LocalFS locks sixteen fixed stripes, `locks/{0..f}.lock`, not one file per dataset id.** The per-id
+  files were created on first use and never removed, so every request naming an absent id left one behind,
+  and on a volume out of inodes `DELETE`, batch delete and expired-dataset cleanup answered `500` and
+  deleted nothing.
+  - Taking a lock needs no free inode. A lock whose stripe is missing and cannot be created takes the
+    storage root itself, so a full volume can still be cleaned up after an upgrade.
+  - `locks/` and its stripes are opened without following a symlink. **Anything at `locks` that is not a
+    real directory stops the store from opening.**
+  - Two processes share a stripe for one dataset in sixteen, so a second process holding a stripe delays
+    this process's lock takers on that stripe until it lets go.
+  - **Upgrading: run one version against a storage directory at a time.** The per-id lock files an earlier
+    version left are removed when the store opens, and a process still running that version locks those
+    files, not the stripes, so the two do not exclude each other.
+- **A stored file that leads out of the storage root is a generic `500`, not the caller's `400`.** It is
+  logged by type only. `/filter` used to return the error's text, which names the dataset id, as its `400`
+  detail; it now decodes its cursor before calling the store, so only the cursor's own error is a `400`.
+  - Two routes answer the batch as usual: batch delete lists such an id in `not_found`, and batch-create
+    reports the item failed.
+  - The artifact route still serves a dataset whose metadata file leads out of the root, without a
+    validator, and no longer records an access for it. The attempt failed on every download, and asyncio
+    logged a traceback carrying the dataset id.
+  - A metadata file that does not parse is still answered `400`: a known issue.
+
+### Security
+
+- **`GET /v1/health/ready` no longer returns the storage path** (security audit finding SEC-F35). The route answers
+  without authentication. The storage dependency's `message` is now `<n> datasets`, or `storage path not found or not a
+  directory` with the 503, and that case logs the path at WARNING. Status codes and the body's keys are unchanged.
+
+## [0.19.1] - 2026-12-30
+
+### Security
+
+- **`GET /v1/health/live` no longer returns an exception's text** (security audit finding SEC-F35; CodeQL
+  `py/stack-trace-exposure`). The route answers without authentication, and its 503 body carried `str(exc)`: for a
+  missing storage directory, the configured path. The body now says `storage path is not a directory`, or, when the
+  tick raises, `liveness tick raised an exception; see the service log`. The path and the exception go to the log.
+  Status codes and the body's keys are unchanged.
+- **`juniper-data[api]` floors `juniper-logging>=0.2.1`** (was `>=0.1.1`; security audit finding SEC-F35, CodeQL
+  `py/log-injection`), and the image runs it. In 12-factor mode, the default in a container, the service's text console
+  wrote a carriage return, U+2028 or one of seven other line breaks in a logged string as it was, so a caller could
+  write what reads as a second record; only a line feed was escaped. juniper-logging 0.2.1 escapes all ten.
+  - The floor brings juniper-logging 0.2.0's one change too: an unset mode is `12factor` under systemd only when
+    `JOURNAL_STREAM` names the process's own stdout or stderr. `scripts/juniper-data.service` logs to the journal, so it
+    stays `12factor`, as containers do. A process that only inherited `INVOCATION_ID` (an IDE terminal, an agent
+    session, a `nohup` launch) is now `custom` and also writes `data.<pid>.log`; `JUNIPER_DATA_LOG_MODE=12factor` keeps
+    it to stdout.
+  - pip moves `juniper-observability` to 0.5.1 with it, and `juniper-service-core` 0.9.0 to 0.9.1: the versions before
+    them cap `juniper-logging<0.2.0`.
+  - `requirements.lock` moves those three pins and no other: `juniper-logging` 0.1.2 -> 0.2.1,
+    `juniper-observability` 0.5.0 -> 0.5.1 and `juniper-service-core` 0.9.0 -> 0.9.1.
+
+## [0.19.0] - 2026-12-30
+
+### Changed
+
+- **Logging runs on juniper-logging, through juniper-observability 0.5.0** (PR 3.2 of juniper-ml's logging plan,
+  `notes/JUNIPER_2026-12-26_JUNIPER-ECOSYSTEM_LOGGING-IMPLEMENTATION-PLAN.md`; LR-01, LR-02, LR-10, LR-37).
+  - **Two modes**, chosen by `JUNIPER_DATA_LOG_MODE` or `JUNIPER_LOG_MODE`. `12factor` writes every record as one
+    line to **stdout** and opens no file. `custom` writes the process's own file, `data.<pid>.log`, under
+    `JUNIPER_DATA_LOG_DIR` (default `$XDG_STATE_HOME/juniper/data/logs`), and the console. Unset, the mode is
+    `12factor` in a container, under Kubernetes or under systemd, and `custom` elsewhere.
+  - **BREAKING for a log reader**: records went to stderr in the line `<asctime> [<LEVEL>] <logger>: <message>`.
+    They now go to stdout (and, in custom mode, a file) in juniper-logging's line, with an ISO 8601 UTC timestamp in
+    milliseconds. A run outside a container now also writes a log file.
+  - **The whole level table**: TRACE, VERBOSE, DEBUG, INFO, STATUS, AUDIT, WARNING, ERROR, CRITICAL and FATAL, in any
+    case, for `--log-level` and `JUNIPER_DATA_LOG_LEVEL`. **An unknown level or format stops startup**, where it was
+    read as INFO or text: `Settings` refuses it, and `--log-level` exits 2 and lists the table.
+  - **`JUNIPER_LOG_LEVEL` and `JUNIPER_LOG_FORMAT` now reach the service.** `Settings.log_level` and `log_format`
+    default to `None` (were `"INFO"` and `"text"`), so an unset value no longer outranks the project-wide variables.
+    The order is `--log-level` or a `Settings` argument, `JUNIPER_DATA_LOG_<PARAM>`, `JUNIPER_LOG_<PARAM>`, then
+    juniper-logging's default.
+  - **`--log-level` now sets the service's level.** It reached only uvicorn's loggers before; it is exported as
+    `JUNIPER_DATA_LOG_LEVEL` for the app the factory builds. uvicorn receives the resolved level as a number, so
+    `--log-level VERBOSE` and `FATAL` no longer fail in uvicorn with `KeyError`.
+  - **The image no longer sets `JUNIPER_DATA_LOG_LEVEL=INFO`**, which outranked `JUNIPER_LOG_LEVEL`. Its level is
+    still INFO unless a variable names another.
+  - `juniper-data[api]` requires `juniper-observability>=0.5.0,<0.6.0` (was `>=0.4.3`), `juniper-logging>=0.1.1,<0.3.0`
+    (new, direct) and `juniper-service-core>=0.7.2,<0.10.0` (was `<0.9.0`).
+  - **The image's lock** moved, regenerated by the lockfile workflow on this change: `juniper-observability` 0.4.4 ->
+    0.5.0 and `juniper-service-core` 0.7.2 -> 0.9.0, with two new pins, `juniper-logging` 0.1.2 and
+    `juniper-config-tools` 0.1.2. Nine more pins move by a minor or patch version: `fastapi` 0.168.3 -> 0.170.4,
+    `numpy` 2.5.5 -> 2.6.0, `curl-cffi` 0.17.1 -> 0.18.0, `anyio` 4.16.0 -> 4.17.0, `annotated-types` 0.8.0 -> 0.9.0,
+    `httpx2` and `httpcore2` 2.18.1 -> 2.18.4, `peewee` 4.5.3 -> 4.5.5 and `python-dotenv` 1.2.4 -> 1.2.5.
+
+### Removed
+
+- **`conf/logging_config.yaml`, `conf/logging_config-CANOPY.yaml` and `conf/logging_config-CASCOR.yaml`** (LR-37).
+  No code read them. Four bash conf files (`conf/get_code_stats.conf`, `get_file_lines.conf`,
+  `get_module_filenames.conf`, `get_file_todo.conf`) named the first in a variable nothing used; those lines are gone.
+  The bash logging files (`conf/logging.conf`, `logging_functions.conf`, `logging_colors.conf`) are read by the
+  `util/` scripts and stay.
+
+### Tests
+
+- **The precedence table runs against the source tree and the built wheel** (LR-33, LR-73):
+  `juniper_data/tests/unit/test_logging_precedence.py` takes `juniper_logging.testing.precedence_cases`, applies the
+  four layers that have a route into juniper-data (a `Settings` argument, `JUNIPER_DATA_LOG_LEVEL`,
+  `JUNIPER_LOG_LEVEL`, juniper-logging's default) through the app's real lifespan, and CI's Build Package job runs it
+  against the wheel it built. juniper-data has no logger class, logging config file or level constant, so the other
+  four layers have no route.
+
+## [0.18.1] - 2026-12-24
+
+### Changed
+
+- **`juniper-data[api]` installs beside juniper-cascor 0.15.0: the `juniper-service-core` range is `>=0.7.2,<0.9.0`**
+  (was `>=0.7.2,<0.8.0`; juniper-data#577). juniper-cascor 0.15.0 requires `juniper-service-core>=0.8.0,<0.9.0`, so
+  pip refused `juniper-data[api]` 0.18.0 and cascor 0.15.0 in one environment.
+  - juniper-data imports only `enforce_auth_posture` from service-core, and no juniper-data code changed after 0.18.0.
+    With service-core 0.8.0 installed, CI's unit selection gives 2729 passed and 14 skipped, and its integration
+    selection 74 passed (Python 3.13).
+  - The floor and `requirements.lock` stay at 0.7.2, so the image does not change service-core.
+- **The image's dependency lock moved**: 23 of the 61 pins of `requirements.lock`, through #566, #571 and #574. The
+  major version is `pyarrow` 26.0.1 -> 27.0.0. The service stack: `fastapi` 0.165.0 -> 0.168.3, `starlette` 1.10.0 ->
+  1.11.2, `uvicorn` 0.55.0 -> 0.58.0, `uvloop` 0.23.0 -> 0.24.0, `pydantic-settings` 2.16.3 -> 2.16.4, `sentry-sdk`
+  3.0.2 -> 3.1.0 and `prometheus-client` 0.26.0 -> 0.27.0. The data stack: `huggingface-hub` 2.5.0 -> 2.8.0, `yfinance`
+  1.8.0 -> 1.9.0 and `curl-cffi` 0.17.0 -> 0.17.1. The other twelve pins move by a minor or patch version.
+
+### Fixed
+
+- **The CI/CD docs no longer say the Dependabot secret store lacks `CODECOV_TOKEN`** (#569, finding D18-21 of the
+  0.18.0 release-day review). It has held the token since 2026-11-04 (11:18:44 UTC), so a run that Dependabot
+  triggers uploads coverage with it: run 47920551710 (2026-12-07) logged `Secret source: Dependabot` and
+  `Token set from input`. `docs/ci_cd/CICD_MANUAL.md` (0.4.12), `docs/ci_cd/CICD_REFERENCE.md`'s `CODECOV_TOKEN` row
+  (0.4.12) and `docs/REFERENCE.md` (0.4.16) now say both stores hold it, and from when.
+
+## [0.18.0] - 2026-12-05
+
+### Changed
+
+- **A correction to 0.17.0's notes: #437 changed a contract, and they did not mark it breaking** (P3 D-07,
+  Overtoad ruling 2026-11-06). Since 0.17.0, `equities_seq` is a `regression` generator at `generator_version`
+  6.0.0, so an artifact minted at 6.0.0 stores `null` for `n_classes` and `class_distribution`, which a 5.0.0
+  artifact filled in. A client that reads either field from an `equities_seq` artifact minted by 0.17.0 or later
+  gets `null`; one minted earlier keeps its values under its own `dataset_id`. `CHANGELOG.md`'s `[0.17.0]` entry
+  for #437 now carries the BREAKING tag; the 0.17.0 Release body and its artifacts are unchanged.
+- **BREAKING (default): the equities generators record every symbol they lose, refuse a lost requested one by
+  default, guard the return targets, and say whether the price response carried the action
+  columns** (W5.7 of juniper-ml
+  `notes/JUNIPER_2026-10-03_JUNIPER-RECURRENCE_EQUITIES-END-TO-END-AUDIT-AND-DEVELOPMENT-PLAN.md`:
+  F-P5, F-P6, F-P8; the motivating case is
+  `notes/JUNIPER_2026-10-04_JUNIPER-RECURRENCE_EQUITIES-CV-BLOWUP-INVESTIGATION.md` §1.1, two mints
+  of one `dataset_id` 85 s apart, the second lacking the action columns and served as complete).
+  - **The default changes.** A request that names its symbols and loses some of them now gets **422**, where
+    0.17.1 minted a silently partial dataset; one that gets no usable data for any of them still gets the older
+    `No data could be retrieved` (400). A caller that relied on the silent shrink sends `allow_truncation: true`
+    (or the deployment sets `JUNIPER_DATA_EQUITIES_ALLOW_TRUNCATION`) and reads `data_quality.dropped_symbols`.
+  - **Lost symbols (F-P5).** Both generators let the universe shrink in silence: a ticker whose
+    download raised was logged and skipped, one that returned nothing was logged at INFO and
+    skipped, and the artifact was indistinguishable from a complete one. The conditioning loop is
+    now one shared `EquitiesGenerator._condition_universe`, which records each lost ticker with its
+    reason, and `_apply_incomplete_policy` treats a lost **requested** symbol like an unrescued
+    fundamental: **422** `IncompleteDataError` under the shut gate (`rows_affected` 0; the message
+    offers `allow_truncation` only, since no rows exist for `incomplete_rows` to accept or drop),
+    minted without it and recorded under **`data_quality.dropped_symbols`** (symbol → reason) with a
+    WARNING under the open gate. A lost ticker of the default universe is recorded, never refused.
+    For `equities_seq` a ticker that conditions to too few rows for one window is a loss too,
+    classified before the policy; it keeps its `ticker_vocab` slot with zero windows, so the code
+    allocation — and every existing `dataset_id`'s arrays — are unchanged.
+  - **The close guard (F-P6).** `return` / `log_return` over a zero, negative or non-finite
+    `close` / `next_close` produced ±Inf / NaN in `y_reg`, caught only by the recurrence reader
+    after the artifact was minted and cached. `_check_return_target_inputs` refuses per ticker,
+    before the target is computed, with a **400** `ValueError` naming the symbol, the row count
+    and the first offending session. `next_close` is not guarded (a zero price is a value there).
+  - **The action columns (F-P8).** `_condition_one` zero-filled `dividend` / `split_ratio` when the
+    response lacked them, with no log line, under the comment "absent means none happened".
+    yfinance adds both columns, zero-filled, under `actions=True`, so an absent column is an
+    anomalous response (or a cache file written from one). The zero-fill is unchanged; the
+    generator now logs it at WARNING and records **`data_quality.actions_present`** (symbol → bool,
+    every symbol in the arrays). It cannot tell an incomplete response from "no actions in range",
+    so this is recorded, never refused: refusal is a request-level choice. The `equities_seq`
+    module docstring and `docs/REFERENCE.md` § Equities Data Quality Annotation document that
+    **`dataset_id` is request-addressed** and the meta `checksum` is the content fingerprint.
+  - `build_data_quality_meta` gains `dropped` / `actions_present` and returns `None` only when every
+    category is clean; the block gains `dropped_symbols` and `actions_present` (both always present
+    when the block exists). The `symbols` field description states the rule.
+  - **`generator_version` is not bumped** (`equities` 5.0.0, `equities_seq` 6.0.0), as for W1.8: a
+    refused request mints nothing, and every request that still mints emits the arrays it emitted
+    before. An artifact whose `data_quality` has no `actions_present` key predates this change.
+  - Pins: `juniper_data/tests/unit/test_equities_producer_guards.py` (new, 35 tests). The OHLCV
+    fixtures of the equities test modules now carry `Dividends` / `Stock Splits` columns — the
+    real shape of a yfinance response — so a fixture without them is the anomaly under test;
+    `test_absent_action_columns_mean_zero_not_missing` asserts the annotation, and the four
+    skip-branch tests (`test_unknown_symbol_skipped_not_fatal`,
+    `test_generate_skips_ticker_whose_download_raises`, `test_generate_handles_ticker_with_no_data`,
+    `test_generate_skips_ticker_shorter_than_lookback`) open the gate and assert the record.
+  - Applied by juniper-ml `util/ad-hoc/2026-10-19_apply_w5_7_producer_guards.py`.
+- **The CI/CD and product docs record the `@claude` checkout pin, what `Documentation Links` runs, the Gitleaks
+  ruleset, and all 16 generators with their sequence windowing.** Four Cursor fleet drafts (juniper-data#509, #510,
+  #511, #515) from juniper-ml's 2026-11-06 flood-4 census, carried as one change on `main` at `28078558`, with 70 of
+  their claims re-checked against `main` and the pinned upstream sources. Each touched doc's stamp is bumped once.
+  - `@claude` on an open pull request (#509): claude-code-action v1.0.265 checks out the head SHA it loaded, and fails
+    with `was updated after the trigger` when the branch moved at or after the mention.
+    `docs/ci_cd/CICD_REFERENCE.md` § Open pull request checkout, plus troubleshooting in the manual and quick start.
+  - `Documentation Links` is four commands, and pre-commit runs only the first (#510): the link check, then
+    `juniper-lint-workflow-paths`, `juniper-lint-agents-md-version` and `juniper-lint-agents-md-header`
+    (`juniper-ci-tools` 0.9.1). `agents-md-touch-up.yml` verifies the date and never commits.
+  - The Gitleaks ruleset, the 8.24.3 engine pin and each event's scan range (#511): `CICD_MANUAL.md` § Gitleaks
+    ruleset and `CICD_REFERENCE.md` § Gitleaks engine.
+  - All 16 registered generators, and a new `docs/REFERENCE.md` § Sequence Windowing (#515), linked from
+    `DEVELOPER_CHEATSHEET.md`, `DOCUMENTATION_OVERVIEW.md`, `QUICK_START.md` and `USER_MANUAL.md`.
+  - **Corrected on the way in.**
+    - `CICD_REFERENCE.md`'s pin table still had `actions/setup-python` at v7.0.0 (`5fda3b95…`), although #507 moved
+      all seven workflows that use it to v7.1.0 (`6d4fd22b…`). #509 also called the other rows unchanged since
+      2026-10-29, but #503 had added `agents-md-touch-up.yml` to the `actions/checkout` row. The table was re-derived
+      from all 14 workflows: 15 rows (18 pinned actions), and no other row disagrees.
+    - #511 quoted gitleaks' refusal of a rule with no regex as `both regex and path are empty`. 8.24.3 prints
+      `both |regex| and |path| are empty, this rule will have no effect` (`config/rule.go`), which the manual now
+      quotes. Its troubleshooting entry said the self-test fails before collection; with parity required and no
+      binary, collection succeeds and the tests that need the binary error at setup.
+    - The claude-code-action version and the `0.17.1` versions are dated rather than stated as the current pins. A
+      closed pull request's branch comes from the default branch, not its base. Locally the link-check hook runs only
+      when the commit includes a `.md` file; CI's `Pre-commit` job runs it on every push, so there a red link check
+      beside a green `Pre-commit` points at the two resolving different `juniper-doc-tools` releases.
+- **The docs record how the failed-auth throttle keeps and drops rows, the image `Publish manifest` gates, the
+  TestPyPI install check and `scripts/check_module_coverage.py`'s two `PASS` lines.** One Cursor fleet draft
+  (juniper-data#521) from round 2 of juniper-ml's flood-4 disposition, carried on `main` at `4f04fc8d`, with its
+  claims re-checked against `main`'s code and workflows. Each touched doc's stamp is bumped once.
+  - `docs/REFERENCE.md` § Failed-Auth Throttle Retention: when a window ends, what cleanup keeps, the 10,000-row cap,
+    and the six `test_middleware.py` tests that pin them. `DEVELOPER_CHEATSHEET.md` links it from two rows.
+  - `docs/REFERENCE.md` § TestPyPI install check and § Publish manifest gates, linked from `CICD_MANUAL.md`,
+    `CICD_REFERENCE.md` and `DEVELOPER_CHEATSHEET.md` (`CICD_QUICK_START.md` links the manifest gates only).
+  - The pre-push coverage hook's `PASS` lines, in `docs/REFERENCE.md` § Coverage Gates, the three CI/CD docs and
+    the cheat sheet.
+  - **Corrected on the way in.**
+    - #521's pin table missed the three `FailedAuthThrottle` tests juniper-data#518 added, which pin the section's
+      rollover, cleanup and cap claims. All six are listed.
+    - It said the cap keeps "the most recently recorded" rows. The trim keys on `window_start`, the first failure
+      of a window, so a source that keeps failing inside one window can be dropped before sources that failed
+      less recently.
+    - A cheat-sheet row's symptom was `PASS: All` printed with a module under 85%, which the script never prints.
+      The symptom is now a push that passes with a module under 85%.
+    - Three troubleshooting entries explained `manifest list references ... verified build digests` by the pushed
+      digest being an OCI index. The merge job already resolves that, so they now say the error means the list
+      does not name exactly the images the build jobs verified.
+    - "Four checks ... fail the run for a reason the job used to be able to miss" now reads "Five checks ... can fail
+      the run": the workflow's history does not show the four listed as fixes, and the CPU-only `docker run` that ends
+      `Verify published image is CPU-only` is a fifth.
+    - It said `latest` is added only on a release, and that a manual run adds only `dispatch-<sha>` because the semver
+      rules match nothing on that event. metadata-action's semver rules read the ref, not the event, and its default
+      `latest=auto` flavor adds `latest` to a non-prerelease match, so a manual run from a `vX.Y.Z` tag re-points
+      `X.Y.Z`, `X.Y` and `latest`.
+    - A release whose tag the semver rules missed has already pushed `:latest` when the version-tag check fails it.
+      `docs/REFERENCE.md` says so, in place of a "Do not" about a green merge job that applied only `:latest`,
+      which that check makes impossible.
+- **`make coverage` runs CI's per-file coverage gate too, so it can now fail where it used to pass (Overtoad ruling
+  2026-11-01).** `util/run_coverage.bash` (0.2.0) adds `--cov-report=json:reports/coverage.json` to the unit-lane run.
+  After the aggregate gate and `scripts/check_module_coverage.py`'s advisory listing, it runs
+  `juniper-coverage-gap-map --coverage-json reports/coverage.json --enforce`, the `Unit Tests + Coverage` step: 90%
+  statement coverage per file, 95% pooled per sub-module.
+  - **The tool.** `juniper-ci-tools` was not a project dependency. When `juniper-coverage-gap-map` is not on `PATH`,
+    the script exits 2 before the tests and names CI's pin, which was then
+    `pip install "juniper-ci-tools>=0.9.0,<0.10.0"`. Since #555 (under `### Added`) the `test` extra carries
+    `juniper-ci-tools>=0.10.1,<0.12.0`, which the script names instead.
+  - **The docs.** `Makefile`, `AGENTS.md` and `docs/REFERENCE.md` § Coverage Gates said it skipped the per-file gate,
+    and now say it runs it.
+  - **Measured locally.**
+    - Without the tool on `PATH`, the script exits 2 at once and runs no test.
+    - With `juniper-ci-tools` 0.9.1 on `PATH`, the whole script exits 0 in 114 s. The results: 2,213 tests passed,
+      aggregate 97.82%, and `Enforcing gate: PASS  (per-file statement >= 90.0%, sub-module pooled >= 95.0%)`.
+  - **Where it was found.** juniper-data#500's lane, carried in juniper-ml's flood-3 record
+    (`notes/JUNIPER_2026-10-08_JUNIPER-ECOSYSTEM_CURSOR-FLOOD-3-DISPOSITION.md` §4).
+- **`agents-md-touch-up.yml` pins `actions/checkout` to a commit SHA (Overtoad ruling 2026-11-01).** It checked out with
+  the `v7.0.1` tag, the one exception to the SHA pins in `.github/workflows/`. It now uses
+  `3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1`, the SHA that tag resolves to and the one the other workflows
+  use. `docs/ci_cd/CICD_REFERENCE.md` drops the exception and lists the workflow in the pin table. The same tag pin
+  stood then in the other seven repositories' copies of this workflow, juniper-ml's included; each of the seven
+  has since moved to the same SHA pin.
+- **A failed Bandit SARIF upload, or a missing SARIF, now fails `Security Scans` on a pull request (Overtoad ruling
+  2026-10-30).** `.github/workflows/ci.yml`'s upload step is `continue-on-error: ${{ github.event_name != 'pull_request' }}`,
+  as in juniper-cascor#735, and on a PR it runs even when bandit wrote no SARIF. The required `Bandit` check is created
+  by code scanning from that upload, so before this a failed upload, or a bandit that wrote no file
+  (juniper-canopy#780's failure), left the PR waiting for a context that never posted while `Security Scans` stayed
+  green. Every other event keeps the old tolerance: the `hashFiles` guard skips the step when there is no SARIF, and a
+  failed upload leaves the job green. `docs/REFERENCE.md` § GitHub Actions Workflows says so. Found in the 2026-10-08
+  flood-3 disposition (juniper-ml `notes/JUNIPER_2026-10-08_JUNIPER-ECOSYSTEM_CURSOR-FLOOD-3-DISPOSITION.md` §8).
+- **`notify-consumers.yml` tells juniper-canopy about a release too.** The matrix is
+  `[juniper-recurrence, juniper-canopy]`: canopy's `juniper-data Schema Drift` workflow (juniper-canopy#777,
+  merged 2026-10-27) listens for `juniper-data-published`, sets no `run-name:`, and checks the released
+  version's generator schemas against its snapshots. `docs/REFERENCE.md`, `docs/ci_cd/CICD_MANUAL.md` and
+  `docs/ci_cd/CICD_REFERENCE.md` name both consumers, and `test_notify_consumers_dispatch.py` pins the two-repo
+  matrix. `CROSS_REPO_DISPATCH_TOKEN` can dispatch into canopy: the `workflow_dispatch` re-send for 0.17.1, run
+  just after the merge (2026-10-30, run 41027844552), started canopy's `juniper-data Schema Drift` for 0.17.1
+  (run 41027857909), which passed.
+- **Temporary files go in the repo's gitignored `tmp/`, never `/tmp` (Overtoad directive, 2026-10-26), and the
+  Overtoad's rulings on it are applied.** `/tmp/` is ignored, the one test that wrote under `/tmp` uses
+  `tmp_path`, and `AGENTS.md` § Temporary files carries the rule and the rulings, retention included.
+  `juniper-check-doc-links` passes `--exclude tmp` in the pre-commit hook and in CI, and `.dockerignore` lists
+  `tmp/` (beside the `*.tmp` file suffix); nothing keeps pytest out of it, and counting scripts are to choose
+  their scope as to `tmp/` deliberately (the Overtoad's revised ruling).
+- **The image's dependency lock moved** (`requirements.lock`): Dependabot #480, #485, #491, #504, #506, #526, #544,
+  #548 and #557, the lock moves in #525 (under `### Security`), #554 and #555, and #561. From 0.17.1's image to this
+  one, 56 pins differ. The wheel's declared requirements move only where this release's other entries say (#554's
+  floors, #555's `juniper-ci-tools` in the `test` extra, and the `juniper-service-core>=0.7.2` floor under
+  `### Security`); this entry is the image (`Dockerfile:33` installs the lock).
+  - **Replaced or removed.** `huggingface-hub` 1.33.0 -> 2.5.0 takes `httpx2` and `httpcore2` (2.17.0, with
+    `truststore` 0.10.5) in place of `httpx` 0.28.1 and `httpcore` 1.0.9 (#480). `aiohttp`, which `fsspec` pulled,
+    leaves with `aiohappyeyeballs`, `aiosignal`, `attrs`, `frozenlist`, `multidict`, `propcache` and `yarl` (#544,
+    which also moved `fsspec` to 2026.9.0 and `datasets` to 5.2.0). `python-dateutil` 4.0.0 drops `six` and takes
+    `tzdata` 2026.6, and `yfinance` 1.8.0 drops `multitasking` (#491, #504, #506).
+  - **Major versions.** `sentry-sdk` 2.71.0 -> 3.0.2: 3.0.0 came with #548, and the Sentry DSN entry under `### Fixed`
+    has what it broke and how #554 repaired it. Also `pillow` 12.3.0 -> 13.0.0, `pyarrow` 25.0.1 -> 26.0.1,
+    `python-dateutil` 2.9.0.post0 -> 4.0.0, `cachetools` 7.2.0 -> 8.0.5 and `soupsieve` 2.10 -> 4.1.4.
+  - **The service stack.** `fastapi` 0.142.2 -> 0.165.0, `starlette` 1.7.0 -> 1.10.0, `uvicorn` 0.54.0 -> 0.55.0,
+    `pydantic` 2.13.5 -> 2.14.4, `pydantic-settings` 2.15.0 -> 2.16.3, `juniper-observability` 0.4.1 -> 0.4.4 (0.4.4
+    came with #557) and `juniper-service-core` 0.7.1 -> 0.7.2 (`### Security` has the two patches).
+  - **The data stack.** `pandas` 3.0.6 -> 3.1.2, `numpy` 2.5.3 -> 2.5.5, `datasets` 5.0.1 -> 5.2.0, `yfinance`
+    1.7.0 -> 1.8.0 and `curl-cffi` 0.16.3 -> 0.17.0. The other 20 pins move by a minor or patch version.
+
+### Added
+
+- **`equities_seq` takes an opt-in scale-free `feature_set` (juniper-data#560).** `"levels"`, the default, is the 15
+  level columns, unchanged. `"log_return_range"` replaces them with `log_return` = ln(close_t / close_{t-1}) (a
+  ticker's first row uses its own open) and `log_range` = ln(high_t / low_t). It is R4 of juniper-ml's
+  `notes/JUNIPER_2026-12-01_JUNIPER-RECURRENCE_LMU-EQUITIES-SKILL-STUDY.md` (D, F.1), whose prototype of these two
+  inputs raised the LMU's linear/GCV mean cross-validated r² on the absolute next-day return from -0.934 to +0.077.
+  - **Only the columns of `X` change.** The rows, windows, dates, `dt`, `target_dt` and both targets are what the same
+    request returns under `"levels"`. The fundamentals options still decide which rows exist.
+  - **No existing `dataset_id` moves.** `EquitiesSeqParams` leaves the field out of `model_dump()` while it holds
+    the default, so a request that omits it or states `"levels"` hashes, and stores `meta.params`, exactly as before.
+    Pinned against three ids computed on `main` before the field. `generator_version` stays `6.0.0`.
+  - **Refusals (400):** `normalize_features=true` with the scale-free set, decided before the cache; and a ticker with
+    a non-positive or non-finite price that a column reads.
+  - It matches the study's `ret_range` prototype, to float32 rounding, on every step of a window but the first, where the prototype used the
+    window's own open as the previous close. `docs/REFERENCE.md` § equities_seq Feature Set and the API reference
+    document it; `tests/unit/test_equities_seq_feature_set.py` pins it.
+- **`util/run_tests.py` runs any subset of the tests locally, with the commands CI runs.** A thin `RepoSpec` over the
+  shared engine, `juniper_ci_tools.run_tests` in juniper-ci-tools 0.10.1: step 5 of § 4.3 of juniper-ml's
+  `notes/JUNIPER_2026-11-26_JUNIPER-ECOSYSTEM_RUN-TESTS-ENGINE-EXTRACTION-PROPOSAL.md`. It reads the lanes from the
+  workflows on every run: `unit-tests` and `integration-tests` (`all`), and `security`, `slow-tests` and
+  `slow-or-integration-tests` (`optional`). `slow-tests` is optional because its `if:` runs it only on a schedule or by
+  hand; `security` is opted in, since it needs the gitleaks binary. `docs/REFERENCE.md` § Running Tests Locally
+  documents it, and `AGENTS.md` lists it in place of the coverage command, which `docs/REFERENCE.md` keeps.
+  - **The pin is `juniper-ci-tools>=0.10.1,<0.12.0`** (the Overtoad's ruling B of 2026-11-30, § 9.4 of juniper-ml's
+    `notes/JUNIPER_2026-11-29_JUNIPER-ECOSYSTEM_RUN-TESTS-ENGINE-0-11-0-DESIGN.md`): in the `[test]` extra, which
+    every job that runs pytest installs through `.[all]`, in the script's `ENGINE_REQUIREMENT`, and in `ci.yml`'s per-file
+    gate and `dependency-docs` installs, which were `>=0.9.0,<0.10.0` and would have replaced the engine with 0.9.1.
+    0.10.0 cannot read `slow-tests`' `rc=0` / `|| rc=$?` step, so the script refuses it, and an engine at 0.12.0 or later,
+    as it refuses a missing one: it names the install and exits 3. `ci.yml`'s `docs` job, `sequence-safety.yml` and
+    `main-verify.yml` keep `>=0.9.0,<0.10.0`: they install juniper-ci-tools alone, and no lane reads them.
+  - `util/run_coverage.bash` (0.2.1) names the new range when `juniper-coverage-gap-map` is missing, and
+    `test_run_coverage_gates.py` pins it. `docs/REFERENCE.md` § Coverage Gates, `docs/testing/TESTING_QUICK_START.md`
+    and the three CI/CD docs name it for the per-file gate and `dependency-docs`; each touched doc's stamp is bumped once.
+  - `juniper_data/tests/unit/test_run_tests.py` (`unit` marker, so `unit-tests` collects it) pins the spec against the
+    real workflows and the docs, through the engine's public API only.
+- **CI runs the unit tests on Python 3.15 as well, as an informational leg that blocks nothing.** Phase 1 of the
+  ecosystem's Python 3.15 migration (the Overtoad's request of 2026-11-14): 3.15 results are reported, and no merge,
+  commit or deployment waits on them.
+  - `unit-tests` gains `Unit Tests + Coverage (Python 3.15 on ubuntu-latest)`, an `include` entry with
+    `experimental: true`. The job's existing `continue-on-error: ${{ matrix.experimental == true }}` applies to that
+    leg alone, so a red 3.15 leg leaves `needs.unit-tests.result`, the Quality Gate and the jobs that
+    `needs: [unit-tests]` unchanged. The context is not in ruleset 14748749.
+  - Measured on juniper-data#538 (run 43655144734), with the 3.15 leg failed on purpose by a temporary last step: the
+    leg's check read `failure`, the Quality Gate printed `Unit Tests: success` and passed, and `build`,
+    `integration-tests`, `dependency-docs` and `docker-build` ran. Every real step of that leg passed on CPython
+    3.15.2: 2401 passed, 14 skipped, 98.12% coverage.
+  - `scheduled-tests.yml`'s `Slow / Integration Tests` matrix gains the same informational 3.15 leg. Its job name now
+    spells out the `(<version>)` suffix GitHub used to append, so the three existing legs post the same names.
+  - `requires-python`, the classifiers, the mypy and ruff targets, pre-commit and the Docker base are unchanged.
+  - `docs/ci_cd/CICD_MANUAL.md`, `docs/ci_cd/CICD_REFERENCE.md` and `docs/REFERENCE.md` describe the leg.
+- **The daily `Scheduled Tests` workflow also runs the 41 benchmarks, untimed, as a smoke run.** The Overtoad's ruling
+  of 2026-11-14: `scheduled-tests.yml`'s selector `-m "slow or integration"` becomes
+  `-m "slow or integration or performance"`, so the pytest-benchmark benchmarks in `juniper_data/tests/performance/`
+  (marked `performance`, which no workflow selected) run on each of its daily legs: 3.12, 3.13, 3.14 and the
+  informational 3.15 leg. The lane now collects 130 tests (was 89): the 41 are added and none is lost.
+  - Timing stays off. `pyproject.toml`'s addopts pass `--benchmark-disable` and the workflow passes no
+    `--benchmark-enable`, so pytest-benchmark calls each benchmarked function once and records no statistics. The lane
+    catches a benchmark that breaks, not one that slows down.
+  - It gates no pull request: the workflow runs only on its schedule and on manual dispatch, and no ruleset requires
+    its contexts. A failure on the 3.15 leg fails neither its job nor the run (`continue-on-error`).
+  - Measured with the step's own command in fresh virtual environments holding the `[all]` dependencies (pytest
+    9.2.0, pytest-benchmark 5.3.1): 130 passed, the 41 included, on CPython 3.14.4, 3.12.16 and 3.15.2. The 41 took
+    about 0.2 s of test time there, and the lane's wall time moved by less than its run-to-run spread, because the
+    lane already imports every test module before it deselects any. Run on their own, they took 2.2 s (3.14) and
+    1.4 s (3.12).
+  - `juniper_data/tests/unit/test_scheduled_tests_selector.py` (new, 4 tests, in the unit lane) pins the selector,
+    the untimed run, the default shell and the two triggers. Seven mutants of the workflow and of the addopts each
+    fail it.
+  - `AGENTS.md`, `docs/testing/TESTING_MANUAL.md` and `docs/testing/TESTING_REFERENCE.md` said that no workflow runs
+    the benchmarks; they now say that this lane runs them, untimed. `docs/REFERENCE.md`'s Scheduled Tests row, the two
+    testing documents and a comment in `juniper_data/tests/integration/test_security_integration.py` quote the new
+    selector.
+- **Tests pin the coverage gates, the Bandit SARIF upload, the image `Publish manifest` job, the TestPyPI install
+  check and the failed-auth throttle.** Five Cursor fleet drafts (juniper-data#512, #513, #514, #516, #517) from
+  juniper-ml's 2026-11-06 flood-4 census, carried as one change on `main` at `28078558`.
+  - `test_bandit_sarif_upload.py`, `test_check_module_coverage.py` and `test_run_coverage_gates.py` (#512) pin the
+    upload step's `if` and `continue-on-error`, `scripts/check_module_coverage.py`'s pass-with-warnings summary, and
+    `util/run_coverage.bash` behind `make coverage` (#502, #503).
+  - `test_publish_image_manifest_identity.py` (#513) and `test_publish_manifest_tag_gates.py` (#514) run
+    `publish-image.yml`'s own shell under `bash -e`, as the runner does, with a stub `docker`: the digest-identity
+    check, then the tag gates (no tags, both linux arches, a release's `X.Y.Z` tag) and the job's `if` and `needs`.
+  - `test_testpypi_install_verify.py` (#516) runs `publish.yml`'s `Verify TestPyPI install` step with stub `sleep`,
+    `pip` and `python`: TestPyPI only, `--no-deps`, and a failed install or version check fails the step.
+  - `test_middleware.py` gains three `FailedAuthThrottle` tests (#517): the cap drops the oldest rows, cleanup keeps a
+    row until two windows have passed, and a rolled-over window counts the next failure as 1.
+  - **Fixed on the way in.**
+    - #514 ran `/usr/bin/bash`, which macOS does not have, so the required `Python 3.12 on macos-latest` lane failed
+      it. It now resolves `bash` from the `/usr/bin:/bin` its shell sees, as #513 does, and fails rather than skips
+      when there is none there.
+    - #513 and #514 ran the steps under `bash -eo pipefail` and called that GitHub's default. A step that names no
+      `shell:` runs as `bash -e {0}` (the v0.17.1 `Publish manifest` log shows `/usr/bin/bash -e {0}`); naming
+      `shell: bash` is what adds pipefail. Both now run `bash -e`, and their docstrings say so.
+    - #516's docstrings said the step compares the installed version with the tag. It only reads the installed
+      metadata; pip's `juniper-data==<version>` pin is what matches the tag. Its assert message said a named shell
+      drops `-e`: `shell: bash` and `shell: sh` keep it, and only a custom template such as `bash {0}` drops it.
+- **Tests pin the request-body cap at exactly `max_bytes`, the lost-symbol refusal under an explicit `false`, the
+  sequence-window cut equalities and the three-way temporal clamp.** Four Cursor fleet drafts (juniper-data#520, #522,
+  #523, #524) from round 2 of juniper-ml's flood-4 disposition, carried as one change on `main` at `4f04fc8d`.
+  Production behaviour is unchanged.
+  - `test_request_body_exact_cap.py` (#520): `RequestBodyLimitMiddleware` delivers a body of exactly `max_bytes`,
+    declared or chunked with no `Content-Length`, and answers 413 one byte later without running the route; a cap of
+    0 still accepts an empty body. `test_middleware.py` sends no body at the cap or one byte over it, so it stays
+    green when either comparison becomes `>=`.
+  - `test_equities_lost_symbol_gate.py` (#522): an explicit `allow_truncation=false` still refuses a lost requested
+    symbol with `IncompleteDataError` on `equities` and `equities_seq` while `JUNIPER_DATA_EQUITIES_ALLOW_TRUNCATION`
+    is on, `incomplete_rows='drop'` included. The 422 body names the alphabetically first eight symbols, and
+    `IncompleteDataError.unrescued` keeps every one. `docs/REFERENCE.md` § Equities Data Quality Annotation says so
+    under "A lost requested symbol is refused by default", and its Pins table lists the class.
+  - `test_sequence_windowing_cut_boundary.py` (#523): `window_one_ticker` puts a target that lands on a cut in the
+    later split, and the embargo keeps a window whose first step is on the cut. `test_sequence_windowing_leakage.py`
+    stays green when those `<` comparisons become `<=`; the `_sequence.py` module docstring now says so.
+  - `test_temporal_split_indices.py` (#524): `temporal_split_indices` keeps a row in each partition from three rows
+    up (and not below), rounds half to even, and refuses ratios that sum to 1.0.
+  - **Fixed on the way in.**
+    - #520's chunked-body docstring said checking each chunk on its own, or using `>=`, "accepts the cross and rejects
+      the exact landing". Each mistake does one of the two: a per-chunk check accepts the cross, and `>=` rejects the
+      exact landing. The docstring now says which.
+    - #522 put its pin row above `TestCloseGuard` and `TestDescriptorAndError`, whose File cell reads "same", so both
+      would have named the new file. The row now follows them.
+    - #522's docstring said the explicit-`false` tests stay green if the lost-symbol site ORs an explicit `false`
+      with the deployment opt-in. The gate is shared: an `or` in `_resolve_incomplete_policy` already fails
+      `test_equities_seq_deployment_policy.py`. What they miss is the lost-symbol branch itself, and the docstring
+      now says that.
+    - #524's docstring said the leakage property test stays green if this helper stops reserving a row for each
+      partition. It asserts a non-empty validation split, and failed when the validation row was dropped. It misses
+      the train and test rows, which is what the docstring now says.
+- **A telemetry test that runs on every FastAPI the floor admits.** In
+  `juniper_data/tests/unit/test_api_app.py`, #454's `test_create_app_disables_fastapi_native_telemetry` reads
+  `app._telemetry` and skips below FastAPI 0.142. There `telemetry=` is not a parameter, and FastAPI keeps it, as
+  given, in `app.extra`. The new `test_create_app_passes_the_telemetry_opt_out_on_every_fastapi` reads whichever the
+  installed FastAPI has, so it runs there too. It sets `FASTAPI_OTEL_AUTO_CONFIGURE=true` before building the app:
+  from 0.143 an omitted `auto_configure` takes its default from that variable, so a dropped `auto_configure` reads
+  `True`; the other four switches default to `True` anyway.
+  - Measured against 11 mutants of `create_app`'s `telemetry=` (the keyword removed, each switch dropped, each turned
+    on), under `JuniperData`'s FastAPI 0.137.0 and under 0.163.1. The new test fails on all 22 runs and passes on the
+    unmutated source. The ported test skips on 0.137.0 and passes on 0.163.1 with `auto_configure` dropped.
+
+### Fixed
+
+- **The republish job copies nothing a release run did not pass, and the install check can mint no credential**
+  (rulings 1 and 2 of 2026-11-16; the port of juniper-cascor#777, the one-artifact template's sweep, to
+  juniper-data#543's entry below, template verbatim).
+  - **The install check has a job of its own** (ruling 2). `Verify the TestPyPI install` needs `Publish to TestPyPI`,
+    and `Publish to PyPI` needs both. It installs the package TestPyPI serves, so it holds `contents: read` alone: no
+    environment and no `id-token`. Until now the check ran in the TestPyPI job, so pip and the check ran with that
+    job's OIDC token-request variables in their environment (the check read only the package's metadata). It keeps its
+    `setup-python` (3.12), its `--no-deps` install from TestPyPI alone and its metadata check, now run from
+    `$RUNNER_TEMP`; it reads the release's tag through the step's `env`, never pasted into the script by an expression,
+    and it checks nothing out. `Publish to TestPyPI` drops its checkout and `setup-python` and holds `id-token: write`
+    alone, so the job that can mint runs only the template steps and the upload. The new job's name holds "TestPyPI",
+    so juniper-ml's release-train ceremony reads its failure as `HALT_TESTPYPI`.
+  - **The install retries, then names index lag.** After its 30 s wait it makes the template's 5 tries, 10 s apart,
+    and after the fifth failed install fails with "… is not installable from TestPyPI after 5 tries (index lag?):
+    Re-run failed jobs; a real failure repeats".
+  - **The check finds the package, not only its metadata** (R4-5 of the sweep's review). `importlib.util.find_spec`
+    locates `juniper_data` without running it (an import needs `python-dotenv`, absent under `--no-deps`), and the
+    check fails unless it is found with an origin, through `SystemExit`, which `PYTHONOPTIMIZE` keeps where it would
+    strip an `assert`. A wheel that held the metadata alone passed before. The line it prints names the version and
+    where the package was found, with no "OK" before the check has passed.
+  - **The republish job refuses unless the tag's release run passed its TestPyPI jobs** (ruling 1).
+    `Find the release run's artifact` takes the tag's newest release run, whether or not its artifact has expired, and
+    refuses unless `Publish to TestPyPI` and `Verify the TestPyPI install` concluded success in their latest attempt
+    (`GET actions/runs/{id}/jobs?filter=all`, each job's record with the highest attempt); it refuses as well when the
+    tag has no release run. Until now it copied TestPyPI's files whatever the release run's jobs concluded.
+  - **`PUBLISH_TAG_PREFIX: v`**, the template's third parameter: the republish job takes the version from a tag only
+    after it, so a `juniper-data-v<version>` tag is refused before any request. The build guard repeats the prefix,
+    since a job-level `if:` cannot read `env`, and its comment notes that a future `rc*` or `hf*` tag convention must
+    widen it.
+  - **Comments**, from the template: the republish job's no longer says the ceremony never reads a dispatch run (since
+    juniper-ml#2592 its monitor does), and the PyPI job's says TestPyPI's record witnesses the files the run built,
+    whose wheel the install check installed.
+  - **`notify-consumers` is unchanged** (`needs: pypi`) and `notify-consumers.yml` is not touched: a republish dispatch
+    still skips it, and `docs/ci_cd/CICD_MANUAL.md` gives the `gh workflow run notify-consumers.yml` command that
+    re-sends it once the republish's `Verify PyPI serves exactly these files` passes.
+  - **Docs.** `docs/ci_cd/CICD_MANUAL.md` (0.4.10), `docs/ci_cd/CICD_REFERENCE.md` (0.4.10), `docs/REFERENCE.md`
+    (0.4.13), `docs/ci_cd/CICD_QUICK_START.md` (0.4.7) and `docs/DEVELOPER_CHEATSHEET.md` (0.4.9) state the install
+    job and the republish job's gate, and the ladder's new facts: when rung 1 refuses; that a TestPyPI job which failed
+    on index lag is re-run ("Re-run failed jobs" uploads the same bytes, which the index accepts) while a failed
+    install check needs a new patch version; that a failed `Verify PyPI serves exactly these files` comes after the
+    upload, where a mismatch needs a new patch version and a check that gave up waiting takes "Re-run failed jobs" on
+    the run whose check gave up (the release run, or the republish's dispatch run), within 30 days of that run; and
+    which tags the ladder covers.
+  - **Pins**, in `juniper_data/tests/unit/test_publish_one_artifact.py` (125 cases, 67 before): the new job's
+    name, `needs`, permissions and lack of an environment; the PyPI job needing both TestPyPI jobs; each job's keys,
+    runner and exact steps, each by its name and action; no `continue-on-error` and no `if:` beyond the listed ones;
+    no `PIP_*` variable in any `env`; each build step's command; the install step's exact script and commands, run from
+    `$RUNNER_TEMP`; no `skip_existing` and no `attestations: false`; retention of exactly 90 days; the workflow's name
+    ending in "to PyPI"; and the prefix with its guard. The template steps and the republish job are pinned, as
+    before, by the digest of each parsed step, now taken at `f5ed30177766` (#777's merge), and, new, by the sha256 of
+    each block's text, comments included: a YAML comment outside a run script was invisible to the parsed digests and
+    to juniper-ml's cross-repo checker, which compares parsed YAML. Both are taken with every `uses:` reduced to its
+    action's name (SWEEP item 23), so a Dependabot bump of an action needs no re-port, and a new case pins each action
+    to one ref. The rehearsals run the new find step against the stand-in GitHub API (no release run, a failed
+    upload, a failed or unfinished install check, a failed build, a job a re-run carried over, with and without
+    GitHub's copies, a failure a re-run repaired, a "Re-run all jobs" whose second attempt failed, each listing order,
+    a listing over two pages, an older run that passed behind a newer one that failed, and both prefixes), the fetch
+    step against a release run and a TestPyPI that name different files, the install step's own shell against stand-in
+    `pip`, `python` and `sleep`, and its package check against a real interpreter, `PYTHONOPTIMIZE` set or not.
+    The new `juniper_data/tests/unit/test_publish_docs_bounds.py` (2 cases), the port of #777's, reads the JSON
+    checks' polls, interval and request timeout and the install check's tries and waits from `publish.yml`, and
+    requires the docs to state them. `test_testpypi_install_verify.py` follows the step into its job: the tag
+    through `RELEASE_TAG`, the check run from `$RUNNER_TEMP`, and five failed installs before the lag error. Each of
+    51 edits to a copy of the workflow (five of them to a copy of a doc), one at a time, fails the tests.
+
+- **`AGENTS.md` no longer lists `/docs`, `/openapi.json` and `/redoc` as auth-exempt.** `EXEMPT_PATHS`
+  (`juniper_data/api/constants.py`) holds the three health paths, `/metrics` and `/metrics/` (APD-DATA-024). The API
+  Documentation list no longer says the explorers can be "disabled via configuration". It now says what
+  `create_app` does: `/docs` and `/redoc` are mounted only while no API key is set, and `/openapi.json` is always
+  served, behind the key once one is set. The file is 8 characters shorter, within its memory budget.
+
+- **PyPI now receives the files TestPyPI took: `publish.yml` builds once, and the run checks every upload by sha256
+  against TestPyPI** (the Overtoad's directive of 2026-11-15: "deploy to pypi should send the same artifact that was
+  already sent to testpypi. an identical hash check, of the artifacts after testpypi deploy and prior to pypi deploy,
+  might also be helpful here to prevent this from slipping through the cracks again."). The `testpypi` and `pypi` jobs
+  each ran `python -m build`, so PyPI served a second build of every release: the 0.17.1 wheel is `cce2c167…` on PyPI
+  and `3b8f1a84…` on TestPyPI, 0.17.0's `680c37b5…` against `2842d5b1…`, and 0.16.0's `8560d60c…` against
+  `ead4708d…`, and each of those sdists differs too (both indexes' JSON, read on 2026-11-15). A port of
+  juniper-cascor#763 and #767, whose template steps it copies verbatim.
+  - **Build once.** A new job, `Build and Validate`, runs the commands both publish jobs ran (`pip install build
+    twine`, `python -m build`, `twine check dist/*`) once, records `SHA256SUMS`, and uploads `dist/` and `SHA256SUMS`
+    as one artifact, `juniper-data-dist`, kept 90 days so it outlives the `pypi` gate (at most 30 days) and the 30-day
+    re-run window. Its guard, `startsWith(github.event.release.tag_name, 'v')`, matches every juniper-data release
+    tag (the 15 before this release, and `v0.18.0`) and the guard `publish-image.yml` applies to the same release
+    event; a dispatch has no release tag, so it
+    builds nothing. On a re-run attempt its first step, `Reuse an earlier attempt's artifact`, finds the run's
+    artifact and skips every later step: download-artifact takes the newest artifact of a name, so a rebuild would
+    become the file PyPI receives.
+  - **TestPyPI.** `Publish to TestPyPI` checks the downloaded files against `SHA256SUMS`, uploads them, and requires
+    TestPyPI's JSON for the version to list exactly those files with those sha256. It polls up to 20 times, 15 s
+    apart, while a file is missing, and fails at once on another sha256 or a file the run did not build. The install
+    check follows, unchanged.
+  - **PyPI.** `Publish to PyPI` keeps its `pypi` environment and gate and no longer checks out or builds anything. It
+    checks the same artifact against `SHA256SUMS`, checks TestPyPI's JSON again, uploads, and checks PyPI's JSON.
+  - **Only the jobs that upload hold `id-token: write`.** The workflow-level grant becomes `permissions: {}`.
+    `Build and Validate` gets `contents: read` and `actions: read`, `Publish to TestPyPI` `contents: read` and
+    `id-token: write`, and `Publish to PyPI` `id-token: write`, so the build, which runs the build backend, can mint no
+    OIDC token.
+  - **Recovery, in the Overtoad's order (ruling of 2026-11-15).** A `workflow_dispatch` from the release tag with
+    `republish_from_testpypi` runs only the new job `Republish the tested files (dispatch only)`, behind the same
+    `pypi` gate. It builds nothing: it downloads the version's files from TestPyPI, checks each against TestPyPI's JSON
+    and, while the release run's artifact exists, against its `SHA256SUMS`, uploads them, and checks PyPI's JSON. If
+    that fails, within 30 days of the release run, "Re-run failed jobs" on it; after that, cut a new patch version.
+    Never "Re-run all jobs". A dispatch runs the workflow file at its tag, so a tag cut before this change has no
+    republish dispatch.
+  - **`notify-consumers` is unchanged** and still runs only after the `pypi` job of a release run. A republish
+    dispatch skips it, because it needs `pypi` and sends the release's tag; `docs/ci_cd/CICD_MANUAL.md` gives the
+    `gh workflow run notify-consumers.yml` command that re-sends it.
+  - Unchanged too: the `release: published` trigger (no `push: tags`), the `testpypi` and `pypi` environments, the job
+    names `Publish to TestPyPI` and `Publish to PyPI` (juniper-ml's release-train ceremony tells the publish jobs apart
+    by them), the build commands, the install check, and `publish-image.yml`. A build failure now fails
+    `Build and Validate` rather than `Publish to TestPyPI`.
+  - **Pins**: the new `juniper_data/tests/unit/test_publish_one_artifact.py` (67 cases), ported from
+    juniper-cascor's. The static cases pin the wiring, each job's exact steps in order, what the workflow kept, and
+    each template step and the republish job, by digest, to juniper-cascor's `publish.yml` at `675884888f5a`. That is
+    a snapshot: a template change in juniper-cascor must be re-ported here and the digests updated with it. The
+    rehearsals run each template step's own Python, extracted from `publish.yml`, against a stand-in index and GitHub
+    API on 127.0.0.1. 17 mutations of the workflow, applied one at a time, each fail it.
+    `test_notify_consumers_dispatch.py` passes unchanged. `test_testpypi_install_verify.py` passes too, and gains a
+    comment on its tag-without-`v` case: the build's guard now keeps such a tag from a release run's install check,
+    and the case stays because it pins the step's own `${VERSION#v}`, which strips at most one `v` and needs none.
+  - Docs: `docs/ci_cd/CICD_MANUAL.md` (0.4.9) § One artifact, checked against TestPyPI and § Recovering a release that
+    did not reach PyPI; `docs/ci_cd/CICD_REFERENCE.md` (0.4.8), `docs/REFERENCE.md` (0.4.12),
+    `docs/ci_cd/CICD_QUICK_START.md` (0.4.6) and `docs/DEVELOPER_CHEATSHEET.md` (0.4.8).
+
+- **A failing informational Python 3.15 leg no longer shows as a failed check** (the Overtoad's report of 2026-11-15:
+  the 3.15 tests "are supposed to produce an informational message without affecting the ability of code to commit,
+  push, PR, or merge"). juniper-data#538 measured the gap here: with its 3.15 leg failed on purpose (run
+  43655144734), the Quality Gate passed but the leg's own check read `failure`. A pull request with such a leg shows
+  a red X and "Some checks were not successful", its merge state reads `UNSTABLE`, and `gh pr checks` and any tool
+  that reads every check call it failing. The 3.15 unit leg passed on `main` when this merged (2026-11-15), so none showed red then.
+  - Every step of `ci.yml`'s `unit-tests` and of `scheduled-tests.yml`'s `slow-or-integration-tests` now carries an
+    `id` and `continue-on-error: ${{ matrix.experimental == true }}`, so on the 3.15 leg a failing step neither stops
+    the job nor turns its check red. A last step, `Report the informational Python 3.15 result`
+    (`if: always() && matrix.experimental == true`), reports each failed step as a `::warning` annotation and as a
+    table in the job summary, and emits a `::notice` when every step passed. The blocking legs are unchanged: the
+    expression is false on them. The Quality Gate and its `needs:` are untouched.
+  - Measured on juniper-ml#2578 (head `91591864`): its `Regression Tests (Python 3.15)` check concluded `success`
+    while two of its steps failed, and carried the warning annotation naming them.
+  - Applied by juniper-ml's `util/ad-hoc/2026-11-15_py315_informational_green_legs.py` (juniper-ml#2578), a textual
+    edit checked by re-parsing the workflow: the same steps in the same order plus the report step, and no other job
+    changed.
+
+- **`scripts/check_module_coverage.py` no longer prints `PASS: All N modules >= 85.0%` right after listing modules
+  below 85%.** The per-module threshold only warns, so when any module was warned the closing line now reads
+  `PASS: aggregate >= 80.0%; K of N modules below 85.0% (warned above, not enforced)`. Exit codes are unchanged.
+  Left over from juniper-data#500.
+- **A rate-limited or throttled caller is told to wait until the window actually rolls over: `Retry-After` and
+  `X-RateLimit-Reset` round up and are never 0 (the Overtoad's flood-4 round-2 ruling, "Both in round 2").**
+  `juniper_data/api/security.py`:
+  - `RateLimiter.check` returned `int(window - elapsed)` on the rejected and the allowed path, with no floor. A
+    sub-second remainder became `0`, so the 429 in the last second of every window said `Retry-After: 0`, telling the
+    client to retry at once into the same rejection; any other fractional remainder was under-reported (9.4 s left
+    said 9). Both paths now return `RateLimiter._seconds_until_reset`, `max(1, math.ceil(window - elapsed))`.
+  - `FailedAuthThrottle.check` floored its wait at 1, so it never said 0, but it truncated too: 9.4 s left said 9,
+    and a client obeying `Retry-After` woke while the window was still closed. It now rounds up with the same floor.
+    A caller who is not blocked still gets `retry_after` 0.
+  - This is juniper-service-core's formula (APD-SVCCORE-004 for its `RateLimiter`, juniper-ml#2524 in 0.7.2 for its
+    `FailedAuthThrottle`); juniper-data keeps its own copy of that code. For every window a float holds exactly, a
+    remainder is never 0 at either call, so the floor is defensive.
+  - `test_retry_after_rounds_up.py` pins it with a frozen clock, through `SecurityMiddleware`'s headers too. 31 of its
+    47 tests fail on the old code. `docs/REFERENCE.md` (§ Rate-Limit Window, § Failed-Auth Throttle Retention,
+    § Non-ASCII API Keys) and `docs/DEVELOPER_CHEATSHEET.md` say how the wait is rounded.
+- **The CI/CD documentation's other stale lines, left over from juniper-data#500.**
+  - `docs/ci_cd/CICD_MANUAL.md`: the trigger matrix no longer says `ci.yml` runs on feature/fix pushes (removed
+    2026-08-13). The job graph and count cover all 14 jobs, with new sections for `async-route-audit`, `docker-build`
+    and `memory-budget`. The `docs` job runs `juniper-check-doc-links`, not the removed `scripts/check_doc_links.py`.
+    The publish stages read as they run: neither sets `attestations`, so the pinned action's default (`true`)
+    applies; the TestPyPI check reads the installed version instead of importing; and the PyPI stage has no install
+    check.
+  - `docs/ci_cd/CICD_REFERENCE.md`: the jobs table adds `async-route-audit`, `docker-build`, `memory-budget` and the
+    macOS leg, gives `security` Python 3.12, and names the Quality Gate's nine `needs:`. The hook table gives bandit
+    1.9.4 and adds markdownlint and the two missing local hooks. Ruff's settings are 320 and `py312`.
+  - `docs/ci_cd/CICD_QUICK_START.md`: step 4 runs the CI docs job's `juniper-check-doc-links` command.
+  - `.github/workflows/ci.yml`: a comment no longer says the removed inline link checker is kept as a revert path.
+- **The Quality Gate no longer reads a cancelled conditional lane as a pass**
+  (`.github/workflows/ci.yml`; juniper-ml
+  `notes/JUNIPER_2026-10-08_JUNIPER-ECOSYSTEM_CURSOR-FLOOD-3-DISPOSITION.md` §4).
+  `dependency-docs`, `security`, `integration-tests` and `docker-build` failed the gate only on
+  exactly `failure`, so a lane cut short by a newer push or a manual cancel, or any result other
+  than `failure`, printed `Quality Gate PASSED`. They now pass on `success` or `skipped` only.
+  `skipped` stays a pass because these lanes do not run on every event: the "failure=error,
+  skipped=OK" design that `5147f6a` recorded. Nothing cancels one of them by design, so accepting
+  `cancelled` was a side effect of the `== "failure"` test, not a choice. Each lane is also its own
+  required context, so a cancelled one already blocked the merge; the gate now agrees.
+  - Pin: `juniper_data/tests/unit/test_quality_gate_results.py` asserts that `cancelled`, `""`,
+    `Failure` and `Success` fail the gate for each of the four lanes (16 new cases, each failing
+    against the old predicate) and that `success` and `skipped` pass. Its earlier assertion that
+    `cancelled` passes is the one this change reverses.
+  - `docs/ci_cd/CICD_MANUAL.md` § Quality Gate and § Job: `required-checks` say the same. The
+    latter also listed `dependency-docs` and `security` as success-only and omitted `docker-build`.
+- **44 of `test_security.py`'s 116 tests never ran in CI; the module is now marked `unit`**
+  (`juniper_data/tests/unit/test_security.py`; the Overtoad's ruling 17 of 2026-11-09 in juniper-ml's Cursor flood-4
+  arc, recorded in §8 of
+  `notes/JUNIPER_2026-11-06_JUNIPER-ECOSYSTEM_CURSOR-FLOOD-4-DISPOSITION.md`). CI's unit lane runs
+  `pytest -m "unit and not slow" juniper_data/tests/unit` and no conftest auto-marks, so the four classes that
+  carried no `unit` mark -- `TestAPIKeyAuth` (18 tests), `TestRateLimiter` (15), `TestSecurityModuleFunctions` (5)
+  and `TestApiKeysSettingsValidator` (6) -- were collected, deselected and never run there; only a local `pytest`
+  ran them. The module now sets `pytestmark = pytest.mark.unit` (62 of the 103 unit modules carry a module-level `pytestmark` that includes `unit`), so a class
+  added later cannot repeat the gap. The three class decorators it makes redundant are gone, and the two
+  docstrings that described the gap are corrected.
+  - Selection, collected on main `272ff615`: the unit lane took 2,271 of the unit directory's 2,411 tests and now
+    takes 2,315. The 44 it adds are exactly the module's deselected tests; no other lane's selection moves.
+  - The 44 pass on Python 3.12, 3.13 and 3.14 under the unit lane's marker selection (the whole lane on a local free-threaded 3.14), and
+    in 20 repeated runs. Two of the 44 sleep 1.1 s each. Each of three one-line breaks of the code they pin fails at least one of them: `APIKeyAuth`
+    keeping blank keys (APD-DATA-003), `RateLimiter._get_key`'s `ip:unknown` fallback, and
+    `Settings._parse_api_keys`' list-branch filter. With each break in place, the unit lane as main selected it
+    still passed (all 2,271 selected; 2,264 passed, 7 skipped locally): only the 44 caught any of the three.
+  - Not changed here: 178 more tests in 9 other files ran in no CI lane (an unmarked class or module, or a
+    class marked only `api` or `performance`, which no lane selected). This release carries both follow-ups: the
+    next entry gives 137 of them a lane, and under `### Added` the daily `Scheduled Tests` workflow runs the
+    other 41, the benchmarks.
+- **137 more tests ran in no CI lane; each now runs in the unit lane or the integration lane** (the Overtoad's ruling
+  of 2026-11-12 in juniper-ml's Cursor flood-4 arc, ruling 25 in §8 of
+  `notes/JUNIPER_2026-11-06_JUNIPER-ECOSYSTEM_CURSOR-FLOOD-4-DISPOSITION.md`; the method is juniper-data#529's). A
+  lane selects by directory and by marker, `pyproject.toml` sets `--strict-markers`, and no conftest marks a test by
+  its directory, so these tests were collected, deselected and never run in CI; only a local `pytest` ran them.
+  - 96 in five `juniper_data/tests/unit/` modules lacked the `unit` mark: all of `test_phase1d_security.py` (35),
+    `test_local_fs_path_traversal.py` (28) and `test_r2_1_2_wire_compat.py` (7), plus `TestCacheAgainstRealStores`
+    in `test_metadata_cache.py` (17) and `TestErrorSurfaceContract` in `test_api_app.py` (9). Each module now sets
+    `pytestmark = pytest.mark.unit`, so a class added later cannot repeat the gap, and the seven class decorators
+    that makes redundant are gone.
+  - 29 sat in `juniper_data/tests/api/test_batch_operations.py`, a directory no pull-request lane collects (its
+    classes carried `api` marks at most, which no lane selects). The module is now
+    `juniper_data/tests/unit/test_batch_operations.py` with the `unit` mark. It needs nothing the unit lane lacks: a
+    `TestClient` over an in-memory store, like `test_api_routes.py` beside it. The `tests/api/` package, then empty,
+    is removed, and `TestBatchEndpoints`' docstring in `test_api_routes.py`, which described the gap, is corrected.
+  - 12 in `juniper_data/tests/integration/test_security_integration.py` lacked the `integration` mark. The module
+    now sets `pytestmark = pytest.mark.integration`, so the integration lane and `scheduled-tests.yml` run it.
+  - Selection, collected on main `3cf8867c`: the unit lane takes 2,540 tests (was 2,415), the integration lane 74
+    (was 62) and `scheduled-tests.yml` 89 (was 77). Each of the 137 added was selected by no lane before. No lane
+    loses a test, and no test body changed.
+  - All 137 passed as they stood on main. They pass in their lanes on Python 3.12 and 3.14, and in 20 repeated
+    runs on each; one sleeps 1.05 s. The unit lane's coverage gates do not move (one more line of
+    `storage/local_fs.py` is covered). For each of the seven modules, a one-line break of the code it pins fails
+    at least one of its newly run tests: `/metrics` mounted without its trusted-IP wrapper, `_validate_dataset_id`
+    without its `..` check, `LocalFSDatasetStore.save` without its cache invalidation, the app's
+    `RequestValidationError` handler left unregistered, a renamed readiness dependency key, `SecurityMiddleware`
+    exempting no path, and batch-create answering 201 after creating nothing. With the break in place, the first
+    four pass the unit lane and the integration lane as main selected them: only the newly run tests see them.
+  - Left in no lane by this change: the 41 benchmarks in `juniper_data/tests/performance/` (marked `performance`,
+    which no workflow then selected). `docs/testing/TESTING_MANUAL.md` and `docs/testing/TESTING_REFERENCE.md` gave
+    "Benchmarks disabled by default" as their CI behaviour; both then said that no workflow runs them, as did
+    `AGENTS.md`. The `Scheduled Tests` entry under `### Added` gives the benchmarks a lane, and all three now say
+    so. The manual states the directory-and-marker rule. `docs/REFERENCE.md` and `AGENTS.md` no longer list
+    `tests/api/`.
+- **The lockfile regen can no longer commit an empty `requirements.lock`**
+  (`.github/workflows/lockfile-update.yml`). The GraphQL payload was built with
+  `--arg contents "$(base64 -w0 requirements.lock)"`. A failure inside a command substitution that
+  is passed as an argument does not trip `set -e`, so a failed encode would have become a signed
+  commit of an empty lockfile (latent: GNU `base64` does not fail on `ubuntu-latest`). The encode
+  is now its own assignment, which `set -e` does stop, and an empty result is refused with
+  `::error::base64 produced an empty payload -- lockfile NOT committed` before `gh` runs.
+  - Pins: `juniper_data/tests/unit/test_lockfile_signed_commit.py` gains three cases, each
+    asserting a non-zero exit, no `gh` call and no payload file: a `base64` stub that exits 1, one
+    that exits 0 and prints nothing, and an emptied lockfile under the real GNU `base64` (skipped
+    off Linux where `base64` has no `-w`, like the payload case beside it). All three fail against
+    the old step, which exits 0 and prints `Signed lockfile commit`.
+  - On a runner whose `base64` has no `-w` (CI's macOS leg), the encode now stops the step, where
+    the old step went on with an empty payload. So the suite installs a stand-in for exactly
+    `base64 -w0 FILE` there, and the cases about what follows the encode (a GraphQL error, a
+    failing `gh`, a missing target) still reach their path. Without it,
+    `test_graphql_errors_are_not_a_signed_commit` and `test_a_failing_gh_is_not_a_signed_commit`
+    failed on that leg. Linux always runs the real `base64`.
+- **The lockfile regen's own failure message never printed: a GraphQL error ended the step at the `gh` line**
+  (`.github/workflows/lockfile-update.yml`, banner 0.1.1, which `docs/ci_cd/CICD_REFERENCE.md` 0.4.9's workflow table now gives). `gh api graphql` exits 1, not 0, on a response that
+  carries GraphQL `errors` (it writes the body to stdout and `gh: <message>` to stderr; cli/cli
+  `pkg/cmd/api/api.go`, `processResponse`), and on an HTTP failure. Called bare under `set -euo pipefail`, that
+  exit ended the commit step before its `.errors` check, so
+  `createCommitOnBranch failed — lockfile NOT committed:` was unreachable and a failing run would have logged only gh's line.
+  The step now captures gh's exit status and stderr, prints gh's message with the `CROSS_REPO_DISPATCH_TOKEN`
+  value masked, and fails with its own diagnostic: the GraphQL `errors`, gh's exit status and what to do, or,
+  when the response carries no `errors`, `gh api graphql failed` and the branch to check, because that log
+  cannot show whether the commit landed. A successful run prints what it printed before. A port of
+  juniper-canopy#814, under the Overtoad's ruling 26 (2026-11-12) of the Cursor flood-4 evaluation.
+  - Pins: the stub `gh` in `juniper_data/tests/unit/test_lockfile_signed_commit.py` now fails as the real CLI
+    does (the body on stdout, then its message on stderr, then the exit status). Five new tests (eight cases) pin
+    both diagnostics, the mask and gh's exit status; all eight fail against the old step, where the 31 existing
+    cases pass. The compare-and-swap case also pins a successful run's exact stdout and empty stderr.
+- **Docs and workflow comments that described behaviour the code does not have** (same record,
+  §4):
+  - `docs/DEVELOPER_CHEATSHEET.md` linked `../AGENTS.md#adding-new-generators`. The section moved to
+    `docs/REFERENCE.md` § Adding New Generators, and the link now points there.
+    `juniper-check-doc-links` checks an anchor only when the link stays in the same file, which is
+    how the dead one survived. No other cross-file anchor in `docs/`, `notes/`, `AGENTS.md` or
+    `README.md` is dead.
+  - The cheatsheet's workflow list named 7 of the 14 files in `.github/workflows/`. It now names all
+    14, and says that `sequence-safety.yml` is a required check and that `main-verify.yml` runs
+    after a merge.
+  - `docs/ci_cd/CICD_MANUAL.md` § Troubleshooting said CodeQL findings "are informational and don't
+    block the merge quality gate". The `main` ruleset (`juniper-data-rules`, id `14748749`) has a
+    `code_scanning` rule for CodeQL and Bandit (alerts at `errors`, security alerts at
+    `high_or_higher`), requires `Analyze (python)`, and requires review threads to be resolved.
+  - `pr-budget-alarm.yml`'s header said a `gh` or `jq` failure is downgraded to a warning and a
+    green run. Only a failed `gh pr list` is. A `jq` failure fails the step under
+    `set -euo pipefail`, as `test_non_json_stdout_is_not_a_quiet_zero` already pins. Comment only.
+  - `claude.yml`'s header said `ANTHROPIC_API_KEY` is set at the org level. juniper-data is
+    user-owned, so no organization secret can reach it; the key is a repository secret.
+    `docs/ci_cd/CICD_MANUAL.md` § claude.yml and `docs/ci_cd/CICD_REFERENCE.md` § Secrets Reference
+    repeated the claim. Comment only in the workflow.
+- **`docs/REFERENCE.md` § GitHub Actions Workflows lists all 14 workflows, each grounded in its file and
+  the live ruleset** (juniper-ml `notes/JUNIPER_2026-10-08_JUNIPER-ECOSYSTEM_CURSOR-FLOOD-3-DISPOSITION.md`
+  §4). The table had 10 rows: `agents-md-touch-up.yml`, `pr-base-branch-guard.yml`, `pr-budget-alarm.yml`
+  and `scheduled-tests.yml` were missing. Each row now names the workflow as the Actions tab does, gives
+  its triggers as declared, and names the required contexts it posts. Ruleset `juniper-data-rules` (id
+  `14748749`) requires 22: 18 from `ci.yml`, `Bandit` from code scanning, and one each from
+  `codeql.yml`, `sequence-safety.yml` and `pr-base-branch-guard.yml`.
+  - Wrong rows. `security-scan.yml` was listed as running on push and pull request, with Gitleaks and
+    Bandit SARIF. It runs weekly and on manual dispatch, runs Bandit and pip-audit, keeps its SARIF as a
+    run artifact, and has no Gitleaks step: that row described `ci.yml`'s required `Security Scans` job.
+    `ci.yml`'s triggers omitted the `data-client-updated` dispatch and manual runs, and `codeql.yml`'s
+    did not say its pull-request trigger is `main` only and its schedule weekly. Neither row named a
+    required context.
+  - Notes under the table record what a row cannot hold. `Slow Tests` is required but runs only on
+    scheduled and manual runs, so a pull request reports it skipped, and its `|| echo` means it cannot
+    fail. `Memory Budget` runs only on pull requests. `Bandit` is posted by code scanning from a
+    `continue-on-error` SARIF upload. A `data-client-updated` dispatch cancels an in-flight push run on
+    `main` and tests the same commit.
+- **The Codecov upload is documented as it behaves: tokenless, and rejected until 2026-10-27** (same
+  record, §8, where it was an unverified lead). No `CODECOV_TOKEN` secret existed then in the Actions,
+  Dependabot or environment stores, so the Python 3.14 leg uploaded with an empty token. Codecov answered
+  `Token required - not valid tokenless upload` on push, pull-request, Dependabot, scheduled and dispatch
+  runs, from the oldest log GitHub then kept (2026-07-30) to 2026-10-27 22:51 UTC, and held no coverage for
+  the repository. At 23:47 UTC it accepted one, from a pull request in this repository, with nothing
+  changed here (the action's inputs differed only in the commit SHA), so the change is on Codecov's side.
+  `fail_ci_if_error: false` keeps the step green either way and it posts no annotation, so it gates
+  nothing. `docs/ci_cd/CICD_MANUAL.md` § Job: `unit-tests` and `docs/ci_cd/CICD_REFERENCE.md`
+  § Secrets Reference described the secret as in use; both then said it was not set. The workflow is
+  unchanged: only the Overtoad can add the secret, or remove the step. The secret is now in the Actions store
+  (since 2026-10-29: the next entry's Codecov item) and the Dependabot store (since 2026-11-04).
+- **The required `Slow Tests` job can fail, and the CI claims juniper-data#499's lane found stale now
+  say what the workflows do** (juniper-ml
+  `notes/JUNIPER_2026-10-08_JUNIPER-ECOSYSTEM_CURSOR-FLOOD-3-DISPOSITION.md` §4: the row of stale
+  claims found by juniper-data#499's lane, and the Codecov row).
+  - **`Slow Tests` (`.github/workflows/ci.yml`).** Its pytest call ended
+    `|| echo "No slow tests found"`, so a failing slow test, a collection error and a run that
+    selected no test all reported success on a context ruleset `14748749` requires. pytest's exit
+    status is now the step's, and exit 5 (no test selected) fails it too, with an
+    `::error title=Slow Tests::` annotation: a lane that runs nothing must not pass. The job still
+    runs only on scheduled and manual runs. The 2026-10-29 06:17 UTC scheduled run selected 15 of
+    2,511 tests (`15 passed, 2496 deselected`), and the same command passes locally, so the schedule
+    stays green. Pin: `juniper_data/tests/unit/test_slow_tests_step.py` (new, 8 tests) runs the
+    step's own shell under `bash -e` with a stand-in `python`. Its five failure cases (pytest exits
+    1 to 5) fail against the old step, which exits 0 for each.
+  - **Coverage thresholds.** `AGENTS.md`, `docs/REFERENCE.md` § Coverage Gates and
+    `docs/ci_cd/CICD_MANUAL.md` said an 85% per-module floor is enforced, all three in CI, and so
+    did `docs/DEVELOPER_CHEATSHEET.md`, `docs/ci_cd/CICD_QUICK_START.md`,
+    `docs/ci_cd/CICD_REFERENCE.md`, the three `docs/testing/` documents, the `coverage-check` hook's
+    comment and name in `.pre-commit-config.yaml`, and `scripts/check_module_coverage.py`'s header.
+    No CI job has run that script since per-file rollout C-5, and it never failed on a module below
+    85%: it prints `WARN`, and fails only below the 80% aggregate or on a measured test file. CI
+    enforces, on all four unit legs, the 80% aggregate (`coverage report --fail-under`, branches
+    counted) and, through `juniper-coverage-gap-map --enforce` at its juniper-ci-tools 0.9.x
+    defaults, 90% statement coverage per file and 95% pooled statement coverage per sub-module
+    (directory). § Coverage Gates now states both gates, their scope and the commands that reproduce
+    the per-file one; `util/run_coverage.bash` and the `Makefile`'s `coverage` help line, which
+    claimed to reproduce CI's gates, say they run only the unit lane and the aggregate gate. No gate
+    changes.
+  - **`docs/ci_cd/CICD_REFERENCE.md`.** The pinned-actions table named 9 actions, several majors old
+    (`actions/checkout` v4.2.2, where v7.0.1 is in use). It is re-derived from all 14 workflows: 15
+    actions, each SHA checked against the tag in its `# vX.Y.Z` comment, and the one tag pin
+    (`agents-md-touch-up.yml`'s `actions/checkout@v7.0.1`) named. The `testpypi` environment has no
+    wait timer and no reviewer, only a tag policy; this file and `CICD_MANUAL.md` said 5 minutes. The
+    Secrets Reference gains `SLACK_WEBHOOK_URL`, which `main-verify.yml` and `pr-budget-alarm.yml`
+    read and which is not set, and its `GITHUB_TOKEN` row names `publish-image.yml` too.
+  - **Workflow comments.** `ci.yml`'s `unit-tests` comment said the macOS leg runs in
+    continue-on-error mode for a soak. juniper-data#63 ended the soak on 2026-05-01, and ruleset
+    `14748749` requires the leg. `pr-base-branch-guard.yml` said `ci.yml` carries a `merge_group`
+    trigger. It does not, and the guard is the only workflow here that declares one. Comments only.
+  - **Codecov (Overtoad ruling, 2026-10-29).** The Overtoad added the `CODECOV_TOKEN` Actions secret on
+    2026-10-29 (22:15:30 UTC), so the upload juniper-data#499 documented as tokenless now carries a
+    token. The Dependabot secret store did not hold it then, so a run that Dependabot triggered still
+    uploaded without one, and `docs/REFERENCE.md`, `docs/ci_cd/CICD_MANUAL.md` and
+    `docs/ci_cd/CICD_REFERENCE.md` say so. That store holds it since 2026-11-04 (11:18:44 UTC): a run Dependabot
+    triggered on 2026-11-30 (run 46514726722) uploaded with it, and the three docs have not caught up. The step
+    is unchanged and still cannot fail (`fail_ci_if_error: false`).
+
+- **The service starts with a Sentry DSN set: `juniper-observability>=0.4.3`, `sentry-sdk[fastapi]>=2.35.0,<4`, and
+  a test that starts the app on the real SDK** (R15 of juniper-ml's R-OBS-SC-2 follow-ups,
+  `notes/JUNIPER_2026-11-23_JUNIPER-ECOSYSTEM_R-OBS-SC-2-FOLLOW-UPS-REMAINING-TASKS.md`).
+  - **The defect.** `requirements.lock` pinned `sentry-sdk==3.0.0` beside `juniper-observability==0.4.2`. 0.4.2's
+    `configure_sentry`, which the lifespan calls (`api/app.py:46`), passes `send_default_pii` and three more init
+    options that sentry-sdk 3.0.0 removed. So once `JUNIPER_DATA_SENTRY_DSN` was set, `sentry_sdk.init` raised
+    `TypeError: Unknown option 'send_default_pii'` and the service did not start. The image installs that lock
+    (`Dockerfile:33`). No deployment sets a DSN, so nothing failed in service.
+  - **The floors.** `juniper-observability>=0.4.3` (was `>=0.4.1`): 0.4.3 (PyPI, 2026-11-27) passes 3.x's options on
+    3.x and 0.4.2's on 2.x. `sentry-sdk[fastapi]>=2.35.0,<4` (was `>=2.0.0`): below 2.35.0, 0.4.3's
+    `configure_sentry` raises `TypeError: Unknown option 'enable_logs'`, and no 4.x has been measured. `AGENTS.md`'s
+    dependency table follows.
+  - **The lock**, regenerated with `lockfile-update.yml`'s own command (uv 0.11.8 on Python 3.14, `--upgrade`), moves
+    `juniper-observability` 0.4.2 -> 0.4.3 and `sentry-sdk` 3.0.0 -> 3.0.1. Seven pins drift with them:
+    `cachetools` 8.0.2 -> 8.0.3, `filelock` 4.3.0 -> 4.3.2, `huggingface-hub` 2.4.0 -> 2.5.0, `lxml` 6.1.3 -> 6.2.0,
+    `packaging` 26.3 -> 26.4, `platformdirs` 4.14.8 -> 4.14.9 and `uvicorn` 0.54.0 -> 0.55.0.
+  - **The test.** `juniper_data/tests/unit/test_sentry_real_init.py` starts the app (`create_app` and its lifespan)
+    with a DSN set, once with `send_pii` off and once on, and checks the client the lifespan left. It runs in a child
+    interpreter, because the SDK's FastAPI and Starlette integrations patch those classes for the whole process. The
+    SEC-10 tests in `test_phase1d_security.py` replace `sentry_sdk` with a stand-in that juniper-observability reads
+    as 2.x, so they pass on every pair. Measured before the floors moved: the new test fails both cases on
+    observability 0.4.2 with sentry-sdk 3.0.0 (`send_default_pii`) and on 0.4.3 with 2.34.1 (`enable_logs`), and
+    passes on 0.4.3 with 3.0.1 and with 2.54.0.
+
+### Security
+
+- **The image picks up R-OBS-SC-2's two security patches.** `requirements.lock` moves
+  `juniper-observability` 0.4.1 -> 0.4.2 and `juniper-service-core` 0.7.1 -> 0.7.2, and nothing
+  else: 69 pins, which CI's constraint-mode freshness resolution reproduces. The image installs
+  that lock (`Dockerfile:33`).
+  - **observability 0.4.2** fixes `configure_sentry`, which `api/app.py:46` calls. Under 0.4.1,
+    once a Sentry DSN was set, a request's `Sec-WebSocket-Protocol`, `X-CSRF-Token` and
+    `X-XSRF-Token` headers reached Sentry in every error event and transaction, whatever
+    `send_pii` said. With `JUNIPER_DATA_SENTRY_SEND_PII` on (opt-in, off by default), every
+    sampled transaction also carried the raw `X-API-Key`, and a cookie under any name the SDK's
+    denylist lacks reached events and transactions alike. 0.4.2 runs its scrubbing hook on
+    transactions too (`before_send_transaction`), redacts the parsed cookies, and filters those
+    three headers and `Proxy-Authorization`.
+  - **service-core 0.7.2** rounds `FailedAuthThrottle`'s `Retry-After` up instead of truncating
+    it. juniper-data imports only `enforce_auth_posture` from service-core, so the change does not
+    reach its own throttle in `api/security.py`, and the pin is consistency with the sibling
+    services. That throttle rounds up in this release all the same, through its own copy of the formula (the
+    `Retry-After` entry under `### Fixed`).
+  - Regenerated with `--upgrade-package` for the two packages only, compiled onto a copy of the
+    lock so every other pin is held (juniper-ml `util/ad-hoc/2026-10-10_targeted_lock_refresh.py`).
+    The `pyproject.toml` floors move in this release: `juniper-service-core>=0.7.2,<0.8.0` (ruling 1 of
+    2026-11-09), and `juniper-observability>=0.4.3`, which #554 set (under `### Fixed`), is already above 0.4.2.
+
+- **CI's Gitleaks step loaded zero rules and could not fail; it now loads gitleaks' built-in
+  ruleset.** `.gitleaks.toml` held an `[allowlist]` and no `[extend]` table, and a gitleaks v8
+  config without `[extend] useDefault = true` loads only its own `[[rules]]`, of which it had none.
+  Every push, pull-request, scheduled and dispatched scan therefore passed vacuously: a fabricated
+  GitHub token went through the config while gitleaks' built-in config flags it (the defect
+  juniper-ml#2203 fixed there). The table is added; the existing commit allowlist is kept.
+  - **History measured.** A `schedule` or `workflow_dispatch` run scans every commit reachable from
+    every remote branch and tag. Measured with gitleaks 8.24.3 over exactly that scope (90 head/tag
+    SHAs, 1140 commits): 27 findings, all false positives -- 22 conda `<package>=<version>=<build>`
+    hashes, 1 documented placeholder API key in `docs/USER_MANUAL.md` and 4 prose matches in
+    `docs/IMPLEMENTATION_PLAN.md`. Each is a commit-scoped entry in the new `.gitleaksignore`, under
+    a comment naming its class; the rescan finds none.
+  - **Conda build strings get a narrow allowlist, because they recur.** Every conda-env refresh
+    rewrites the `<package>=<version>=<build>` lines under a new commit, which no commit-scoped
+    entry can name in advance, so the next refresh would have failed the PR scan and then the push
+    scan of `main`. `.gitleaks.toml` adds an AND-scoped allowlist to `generic-api-key` alone: a
+    finding is dropped only when its file is `conf/conda_environment*.y(a)ml` or
+    `conf/requirements-conda.txt` AND its whole secret is `<version>=<build>` with a conda build
+    string (`h<7 hex>_<n>`, `pyh<7 hex>_<n>` or `py<NNN>h<7 hex>_<n>`). gitleaks 8.24.3 has no
+    top-level `[[allowlists]]` or `targetRules`, which its config loader would drop silently, and its
+    global `[allowlist]` is OR-only. So the allowlist is a rule allowlist, merged into the default
+    `generic-api-key` rule, which keeps its regex, entropy and own allowlists. Without the ignore
+    file the full-history scan now reports 5 findings (the non-conda ones), down from 27: the
+    allowlist alone covers all 22 conda findings. Their commit-scoped entries stay.
+  - **The engine is pinned**: `GITLEAKS_VERSION: "8.24.3"` on the gitleaks-action step, the version
+    its v3.0.0 installs by default, so a bump of the action SHA cannot change it silently.
+  - Pins: `juniper_data/tests/unit/test_gitleaks_config.py` (new, 11 tests):
+    - the config extends the defaults;
+    - the conda allowlist is AND-scoped, on `generic-api-key` only, over exactly those two path
+      patterns;
+    - the real engine fires the built-in `github-pat` rule on a runtime-built fabricated token
+      through the auto-discovered and the explicit config (with a no-config control);
+    - in a conda file the real engine allowlists a build string, but still fires on the same line
+      in any other file and on a real-looking value in a conda file, under `generic-api-key` and
+      `github-pat` alike;
+    - the ignore file is commit-scoped and classed;
+    - CI pins the engine and runs this file.
+
+    Its real-engine cases skip in the unit-test job (no binary) and run in the Security Scans job,
+    after pip-audit, with `GITLEAKS_PARITY_REQUIRED=1`, which turns a missing binary into a failure.
+- **A pull request's Gitleaks scan now covers every commit in its `base..head` range; gitleaks-action stopped at the
+  30th, and dropped what merges brought in (juniper-ml's Cursor flood-4
+  record, `notes/JUNIPER_2026-11-06_JUNIPER-ECOSYSTEM_CURSOR-FLOOD-4-DISPOSITION.md` §4, the juniper-data row; Overtoad ruling
+  "Fix now", 2026-11-08).** gitleaks-action v3.0.0 lists a pull
+  request's commits with one unpaginated `GET /repos/{owner}/{repo}/pulls/{pull_number}/commits`, which returns 30
+  per page by default, oldest first, and at most 250 in all. It then scans
+  `--no-merges --first-parent <page[0]>^..<page[-1]>` (`src/gitleaks.js` at `e0c47f4f…`; the bundled
+  `dist/index.js` it runs has no `paginate` call). Commit 31 onwards was never scanned, and on a pull request of any length `--first-parent` from the page's last
+  commit dropped every commit a merge had brought into the branch. On juniper-ml#1797 (88 commits) the action logged `12 commits scanned.`: one commit
+  of the pull request and 11 already on `main`. No juniper-data pull request has had more than 18 commits (507 of
+  them, to 2026-11-08), so the 30-commit page never cut a scan short here, but `--first-parent` did: on #370 (18
+  commits, nine of them merges) the action logged `14 commits scanned.`, one of its nine non-merge commits and 13
+  already on `main`. Each of the other eight headed its own single-commit pull request (#337, #338, #341, #344, #346,
+  #352, #356 and #360), but those pull requests' scans, like #370's own, ran before 2026-10-25, when `.gitleaks.toml`
+  loaded no rules (the entry above), so none of them could have found anything.
+  - **The fix.** `.github/workflows/ci.yml` skips the action on `pull_request`. `Install Gitleaks (pull request)`
+    downloads the same 8.24.3 release tarball and checks it with `sha256sum --check --strict` against
+    `GITLEAKS_SHA256` (`9991e0b2…`, the release's `linux_x64` checksum) before unpacking it. `Run Gitleaks over the
+    pull request` scans `<base>..<head>` from the event payload with the action's detect flags (not its
+    `--no-merges --first-parent`) and the auto-discovered `.gitleaks.toml` and `.gitleaksignore`. With
+    `--remerge-diff` it also scans what each two-parent merge commit in the range changed itself, such as a conflict
+    resolution: until now a pull request's scan never saw that, a squash merge's `push` scan saw it only after the
+    merge, and after a merge-commit merge no event did. A clean merge prints nothing, so merging `main` into a pull
+    request does not scan `main`'s side again. git prints no such patch for an octopus merge
+    (`diff: warning: Skipping remerge-diff for octopus merges.`), so the step refuses a range that holds one. The
+    engine reads `git log` through a filter that deletes the notes `--remerge-diff` writes into a merge's file
+    headers (`remerge CONFLICT ...`): gitleaks 8.24.3's patch parser otherwise names a finding in the conflicted file
+    `b/<path>`, and when a note holds the word `commit` (the path `.pre-commit-config.yaml`, or a parent subject such
+    as `pre-commit autoupdate`) drops the merge's SHA from that finding and every later one in the merge, leaving
+    file-scoped fingerprints that no `.gitleaksignore` entry can match. It fails the way the action does: a leak with
+    1, any other gitleaks failure with its own code. It refuses a base or head the checkout does not hold, logs the
+    range's commit count beside the payload's, and leaves the redacted SARIF in the `security-reports` artifact.
+    `push`, `schedule` and `workflow_dispatch` still run the action, unchanged; none of them lists commits through
+    the API. Not covered on a pull request, as before: a commit a force-push removed before any run scanned it, and
+    whatever the pull request's own `.gitleaks.toml` or `.gitleaksignore` allows.
+  - **Reproduced** on a scratch clone with no remote, with gitleaks 8.24.3 and fabricated tokens built at runtime
+    (`util/ad-hoc/2026-11-08_reproduce_gitleaks_pr_commit_window.py`). Over 35 commits with a token in commit 1 and
+    in commit 35, the action's argv over its first page finds only commit 1, the same argv over the newest 30
+    commits finds only commit 35, and the new step finds both. A token on a side branch merged into a five-commit
+    pull request passes the action's argv and fails the new step.
+  - **Pins**, in `juniper_data/tests/unit/test_gitleaks_config.py` (35 tests, from 11):
+    - the action skips pull requests; the install's version and digest; the scan's event range, its step order
+      and the job's `fetch-depth: 0`;
+    - the scan step's own shell under `bash -e` with a stand-in engine: its argv, `--remerge-diff` included, the
+      action's exit mapping, a refused range, the count warning, a refused octopus merge, and the engine's `git`,
+      which drops the `remerge` notes and nothing else;
+    - the same shell with the real engine: a token in the 1st and the 35th commit, one a merge brought in, one that
+      only a merge commit's own changes hold (added during the merge, or written into a conflict resolution), the
+      same under the merge's SHA and the file's own path when the conflict note says `commit`, whose `Fingerprint:`
+      lines, appended to `.gitleaksignore`, clear the next run, a clean range whose base commit holds a token, and a
+      clean merge of a base branch that holds one.
+
+    `util/ad-hoc/2026-11-08_verify_gitleaks_pr_scan_tests_are_not_vacuous.py` makes fourteen edits of `ci.yml`, one
+    at a time, each undoing one property of the fix (among them the 30-commit cap, `--first-parent`,
+    `--remerge-diff` dropped or replaced by a first-parent patch, the octopus refusal, the `git` filter and the exit
+    status it passes on), and the tests catch each.
+  - **The same action ran the same way on `pull_request`** in seven other repositories' CI: juniper-ml,
+    juniper-canopy, juniper-cascor, juniper-data-client, juniper-cascor-client, juniper-cascor-worker and
+    juniper-deploy. Each has since merged a port of this change: juniper-data-client#260 (2026-11-13), then on
+    2026-11-15 juniper-cascor-client#196, juniper-cascor-worker#230, juniper-cascor#761, juniper-deploy#277,
+    juniper-canopy#822 and juniper-ml#2587.
+  - Docs: `docs/ci_cd/CICD_MANUAL.md` § Gitleaks ruleset (the event table, what each event does with a merge commit's
+    own changes, **Pull requests** and its force-push limit, the self-test, three new troubleshooting entries) and
+    `docs/ci_cd/CICD_REFERENCE.md` § Gitleaks engine, its `GITHUB_TOKEN` row and the artifact-retention rows.
+- **The Gitleaks test now pins what keeps a leak failing the required `Security Scans` check.** Nothing in
+  `juniper_data/tests/unit/test_gitleaks_config.py` did. Each of twelve one-line edits of `ci.yml` left the file green
+  in both of its lanes, the unit lane and the self-test with the real engine: `continue-on-error` on the job, on
+  `Install Gitleaks (pull request)` or on `Run Gitleaks over the pull request`; a job-level `if:`; the job renamed; the
+  self-test's command with `|| true` or with `-k "not real_engine"`; the digest check with `|| true`, or against a hash
+  of the downloaded file itself; the report upload without `if: always()`, or with its path narrowed to
+  `bandit.sarif`; and a `git` filter that deletes every line holding the word `remerge`, not only git's notes. They
+  are the twelve that the review of juniper-data-client#260, the first port of the pull-request scan, found its first
+  tests left alive; here they were re-run against `main`'s `ci.yml` before this change.
+  - **Pins**, in the existing cases (still 35 tests): the job's name, and no job-level `if` or `continue-on-error`;
+    no `continue-on-error` on the install, the scan or the self-test; the self-test's whole command and its one
+    condition, `github.event_name != 'repository_dispatch'`; the digest line, whole; the report upload under
+    `if: always()`, with `path: reports/security/`, after the scan. The stand-in engine's merge line now holds the
+    word `remerge`, and has to reach the engine. `ci.yml` is unchanged.
+  - `util/ad-hoc/2026-11-08_verify_gitleaks_pr_scan_tests_are_not_vacuous.py` gains those twelve edits and three
+    more (`continue-on-error` on the self-test, a self-test condition that also skips `pull_request`, and the upload
+    moved ahead of the scan), 29 in all, and a `--backup` option; the tests catch each.
+  - Docs: `docs/ci_cd/CICD_MANUAL.md` § Gitleaks ruleset (**Pull requests** and **Self-test**).
+
+## [0.17.1] - 2026-10-10
+
+### Security
+
+- **The wheel's floors follow the lock**: `juniper-observability>=0.4.1` and
+  `juniper-service-core>=0.7.1,<0.8.0`, so a pip install of 0.17.1 over an older environment
+  upgrades both. They ride in this release PR because a PR that touches `pyproject.toml` on any
+  other branch triggers `lockfile-update.yml`, which regenerates the whole lock with `--upgrade`.
+- **The image picks up the two shared security patches**: `requirements.lock` moves
+  `juniper-observability` 0.4.0 -> 0.4.1 and `juniper-service-core` 0.7.0 -> 0.7.1, and nothing
+  else. The 0.17.0 image installs that lock (`Dockerfile:33`), so it shipped observability 0.4.0,
+  whose `configure_sentry` still sends frame-local variables to Sentry. `api/app.py` calls it, and
+  a frame local could hold the real API key. 0.4.1 passes `include_local_variables=False`.
+  service-core 0.7.1 fixes `APIKeyAuth` and `FailedAuthThrottle`; juniper-data's own copies in
+  `api/security.py` already carried both fixes in 0.17.0 (#440, #476), so that pin is consistency
+  with the sibling services. The lock was regenerated with `--upgrade-package` for the two packages
+  only (69 pins; the freshness gate's constraint-mode resolution reproduces them).
+
+## [0.17.0] - 2026-10-08
+
+### Added
+
 - **The publish path asserts that the image serves, and that it is the version it is tagged**
   (`util/check_image_serves.py`, new; `publish-image.yml`). The existing checks cover what the image
   contains and that `juniper_data` imports. Neither can see a stale version. The worker's 0.5.0 and
@@ -22,15 +1081,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and fails that image when told to expect `0.16.0`. The script is the same one the four other image
   repos carry. `juniper_data/tests/unit/test_check_image_serves.py` (new, 22 tests) needs no Docker.
   This is item 5 of the juniper-ml container-registry rollout handoff.
+- **`equities_seq` documents the recurrence-ready request** (W1.1(a) of juniper-ml
+  `notes/JUNIPER_2026-10-03_JUNIPER-RECURRENCE_EQUITIES-END-TO-END-AUDIT-AND-DEVELOPMENT-PLAN.md`;
+  docs only, no behaviour change). The bare defaults are untrainable by juniper-recurrence: columns
+  7, 8 and 14 of `X` carry NaN before each ticker's first SEC filing (F-P1, juniper-data#409).
+  - **Dataset half:** `fundamentals_fill: "drop"`, `normalize_features: false`,
+    `regression_target: "log_return"`, explicit `symbols`. `normalize_features: false` restates the
+    default and hashes to the same `dataset_id`.
+  - **Model half** (the juniper-recurrence `POST /v1/train` / `POST /v1/crossval` body):
+    `readout: "rff"`, `ridge: 1.0`, `rff_features: 256`, `rff_gamma: "median"`. They are not
+    juniper-data params, and `POST /v1/datasets` ignores them silently.
+  - `normalize_features` stays `false`: producer normalisation is fitted on the pooled `train`
+    partition, so it is a convenience for the happy path and not a cross-validation control, and
+    the 2026-10-04 measurement (juniper-ml
+    `notes/JUNIPER_2026-10-04_JUNIPER-RECURRENCE_EQUITIES-CV-BLOWUP-INVESTIGATION.md` §3.3) gave no
+    reason to enable it.
+  - Written in the `equities_seq` module and class docstrings, a new `docs/REFERENCE.md` section
+    (Equities Sequence: Recurrence-Ready Parameters) and `docs/DEVELOPER_CHEATSHEET.md`. Both
+    documents also carried a claim that the `fundamentals_fill` default is `"zero"`; it has been
+    `"nan"` since 2026-09-05, and the claim is corrected.
+  - `TestRecurrenceReadyBundle` (`juniper_data/tests/unit/test_equities_seq_generator.py`) pins the
+    bundle as finite and the bare defaults as non-finite in exactly columns 7, 8 and 14.
 
 ### Changed
 
-- **`equities_seq` is declared `regression`, not `classification`, and its `generator_version`
-  is 6.0.0** (X8, owner ruling 2026-09-24). The generator emits two targets: a one-hot next-day
+- **`create_app` opts out of FastAPI's native telemetry** (#454). FastAPI 0.142, which the image
+  runs since #446 (below), ships built-in telemetry with tracing, metrics, logs, operation spans and
+  auto-configuration all on by default. `create_app` now passes all five as `False`, so FastAPI's own
+  instrumentation cannot overlap the service's configured observability (Sentry, Prometheus,
+  structured logging). This is hardening rather than a fix for a live leak: `configure_sentry`
+  installs no OpenTelemetry provider, so the only visible effect before was a startup warning when
+  `OTEL_EXPORTER_OTLP_ENDPOINT` is set. On FastAPI < 0.142, which `pyproject.toml` still admits, the
+  keyword is inert (it lands in `app.extra`); the test pins all five flags off and skips there.
+- **The image's dependency lock moved** (Dependabot #441, #446; `requirements.lock`). The notable pins:
+  `fastapi` 0.141.1 → 0.142.2 (which adds `opentelemetry-api` 1.45.0 for the telemetry above),
+  `starlette` 1.6.0 → 1.7.0, `uvicorn` 0.53.0 → 0.54.0, `sentry-sdk` 2.70.0 → 2.71.0, `uvloop` 0.22.1 →
+  0.23.0 and `websockets` 17.1 → 17.2, plus eight smaller moves (`charset-normalizer`, `filelock`,
+  `huggingface-hub`, `peewee`, `platformdirs`, `python-dotenv`, `pytz`, `soupsieve`). The wheel's declared requirements are
+  unchanged; this is the image.
+- **BREAKING (contract): `equities_seq` is declared `regression`, not `classification`, and its `generator_version`
+  is 6.0.0** (X8, Overtoad ruling 2026-09-24; the tag was added in 0.18.0, P3 D-07). The generator emits two targets: a one-hot next-day
   direction (`y_*`) and a next-day close (`y_reg_*`). `task_type` has no word for "both".
   - The one model that trains on it, juniper-recurrence's LMU, reads `y_reg_*` by key, and
     juniper-canopy already labelled it `regression`. So the two vocabularies disagreed, and the
-    owner ruled that juniper-data changes its label.
+    Overtoad ruled that juniper-data changes its label.
   - **What changes:** `POST /v1/datasets` dispatches meta on the registry's `task_type`, so an
     `equities_seq` artifact's `n_classes` and `class_distribution` are now `null`. The arrays,
     the checksum and every other meta field are unchanged.
@@ -40,7 +1134,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     relabel went stale until #427.
   - **The equities pair now differs for the first time.** Flat `equities` keeps
     `classification` at 5.0.0, because the ruling named `equities_seq` only.
-  - **Consumer census** (all nine repos, plus juniper-slacker): nothing breaks.
+  - **Consumer census** (all nine repos, plus juniper-slacker): nothing in the ecosystem breaks; the BREAKING tag is
+    for clients outside it that read `n_classes` or `class_distribution`.
     - juniper-recurrence never reads juniper-data's `task_type`: its model, crossval and bench
       use the model's own label, and pick `y_reg_*` by key.
     - `GeneratorInfo` does not carry `task_type`, so the `/v1/generators` listing is unchanged.
@@ -48,117 +1143,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       "task: regression" and drops its class-distribution line for these artifacts.
   - `juniper_data/tests/unit/test_equities_seq_task_type.py` (new). `test_val_emission_guards.py`
     records the reason for the 6.0.0 bump.
+  - *Moved here from `[0.16.0]`: #437 merged at 09:14Z on 2026-09-24, after `v0.16.0` was tagged at `39d1cab2`, so 0.16.0 does not carry it.*
+- **Under `fundamentals_fill="drop"`, a `purchase_date` after `start_date` is refused** (W1.8,
+  F-P2). This applies the plan's recommended R3 pending the Overtoad's ruling (alternatives: a
+  documented finite sentinel; dropping rows without refusing).
+  - **Before:** `cost_basis` is NaN on every row before the purchase session (APD-DATA-042), and
+    `drop` removed only the rows lacking shares, so such a request minted a non-finite
+    `cost_basis` in an artifact the caller had asked to be complete.
+  - **Now:** `EquitiesParams` refuses it with **400** `Invalid parameters: …`, naming both dates
+    and the fill mode. The check runs before the `dataset_id` is hashed and looked up, so an
+    artifact minted before this change cannot answer the refused request. A pre-purchase row
+    that still reaches conditioning (a provider row dated on a weekend, or before `start_date`)
+    is dropped exactly like a row without shares, with a WARNING.
+  - **"After" means at least one weekday apart.** The defaults (`2000-01-01`, a Saturday, and
+    `2000-01-03`, a Monday) stay accepted, and with them juniper-canopy's two equities registry
+    seeds, which send `drop` with the default dates. Exchange holidays are not modelled, so a
+    start on one with a purchase on the next session is refused.
+  - **Unchanged:** `nan` and `zero`, which still emit the pre-purchase rows with a NaN
+    `cost_basis`.
+  - **`generator_version` is not bumped** (`equities` 5.0.0, `equities_seq` 6.0.0). A refused
+    request mints nothing, and every request that still mints emits the arrays it emitted before:
+    with no weekday between the two dates its frame holds a pre-purchase row only if the provider
+    dates one on a weekend or before `start_date`, and none of the 3,193,942 rows in the
+    development host's download cache is either.
+  - Both generators are affected: they share `EquitiesGenerator._condition_one` and both emit
+    `cost_basis`. Pins: `TestCostBasisUnderDrop` (`test_equities_generator.py`) and
+    `test_create_dataset_refuses_drop_with_a_later_purchase_before_the_cache`
+    (`test_api_routes.py`).
 
 ### Fixed
 
 - **A conditional `PATCH /v1/datasets/{dataset_id}/tags` can no longer pass its check and then
-  lose the race.** 0.16.0 promised that it could not (#428). On one host it could:
-  `PATCH /v1/datasets/batch-tags` read and wrote the metadata in two unlocked hops,
-  `DELETE /v1/datasets/{dataset_id}` took no lock, and `POST /v1/datasets` saved without the
-  file lock, and without either lock for an unnamed dataset. Any of them could land between a
-  conditional PATCH's passed check and its write.
-  The PATCH then erased the batch's acknowledged edit, wrote its stale copy over the create, or
+  lose the race.** 0.16.0 promised that it could not (#428). On one host it could.
+  `PATCH /v1/datasets/batch-tags` read and wrote the metadata in two unlocked hops, and
+  `DELETE /v1/datasets/{dataset_id}` took no lock, so either could land between a conditional
+  PATCH's passed check and its write. The PATCH then erased the batch's acknowledged edit, or
   answered `200` with a new `ETag` for a dataset the delete had just removed, because
   `update_tags` ignored `update_meta` reporting it gone.
-  - **Every route that creates, edits or deletes a dataset now takes the same two locks, in
-    `update_tags`' order.**
-    - batch-tags applies each dataset's edit through `update_tags`, still without evaluating
-      preconditions. The response has the same shape, but a dataset gone by the time of its
-      write is now listed in `not_found`, not `updated`.
-    - `DELETE`, batch delete and expired-dataset cleanup delete through the new
-      `DatasetStore.delete_under_lock`.
-    - `POST /v1/datasets` and batch-create save through `save_versioned`, which now checks
-      again, under both locks, that the dataset is absent. A create that finds it there writes
-      nothing and answers with the stored dataset, as a cache hit does. Two creates of one id
-      used to both save, so the later save replaced a create already answered `201`.
+  - **Every route that edits or deletes a dataset now takes the same two locks, in
+    `update_tags`' order.** batch-tags applies each dataset's edit through `update_tags`, still
+    without evaluating preconditions and with the same response. `DELETE`, batch delete and
+    expired-dataset cleanup delete through the new `DatasetStore.delete_under_lock`.
   - **Why the lock is taken outside each store's `delete`.** `delete_under_lock` wraps each
     store's own `delete` and is never called from inside one: `_version_lock` is one
     non-reentrant lock shared by every store, and `CachedDatasetStore.delete` calls two other
     stores' `delete`.
-  - **A dataset gone by the write is a `404`.** One removed by something outside the locks
-    between the read and the write no longer gets a `200` with an `ETag` -- unless, on LocalFS,
-    the removal lands between `update_meta`'s existence check and its rename, a narrower window
-    that predates this change.
+  - **A dataset gone by the write is a `404`.** One removed between the read and the write, by
+    something outside the locks, no longer gets a `200` with an `ETag`.
   - **Scope.** The guarantee holds across processes on one host with LocalFS, and within one
-    process with the Redis and Postgres stores. It does not hold for `CachedDatasetStore`, whose
-    cache fills write without either lock; the service wires LocalFS.
-  - **A create holds the locks only to commit.** It compresses and writes its artifact to a
-    temporary file first, outside the locks (`stage_save`), so no other writer waits for that.
-    Under the locks it checks existence again, allocates a named dataset's version, writes the
-    metadata and renames both files into place. A store that stages nothing (every store but
-    LocalFS) still saves whole under the locks.
-  - **The cost.** `_version_lock` is process-global: a delete, each dataset of a batch-tags and a
-    create's commit each hold it, and every other lock taker in the process waits that long. On
-    LocalFS that is a few file operations, plus, for a named create, the listing that allocates
-    its version (`list_versions`), which reads every dataset's metadata unless it is cached. A
-    second process on the storage directory, holding the lock of any dataset on a lock stripe,
-    delays this process's lock takers on every dataset of that stripe, one in sixteen, until it
-    lets go. Nothing on the event loop waits for either lock (below).
-  - **Lock files.** LocalFS used to create a lock file per dataset id on first use and never
-    remove it. It now locks one of 16 fixed stripes, `locks/{0..f}.lock`, created with the store
-    and opened with `O_NOFOLLOW` and `O_CLOEXEC`.
-    - A request naming an absent id leaves no file behind.
-    - `locks/` is opened once, without following a symlink, and each stripe is opened through
-      that descriptor, so a `locks` swapped for a symlink later is not followed. A symlink
-      planted at a stripe is refused, and one planted before the store opens does not stop the
-      other stripes being created.
-    - Anything at `locks` that is not a real directory -- a symlink, wherever it points, or a
-      file -- stops the store from opening. The service used to start over a file there and
-      answer every write with a `500`.
-    - Taking a lock needs no free inode. The stripes exist from the start, and a lock whose
-      stripe is missing and cannot be created -- when `locks/` could not be made, on a volume
-      already out of inodes -- takes the storage root itself, which needs none. So on a volume
-      out of inodes `DELETE`, batch delete and cleanup still delete, after an upgrade too.
-    - The per-id lock files an earlier version left in the storage root are removed when the
-      store opens. A process running an earlier version locks those files, not the stripes, so
-      the two do not exclude each other: run one version against a storage directory at a time.
+    process with the Redis, Postgres and cached stores.
+  - **Lock files for absent ids.** `DELETE`, batch delete and batch-tags now also leave the
+    lock file for an id that does not exist, as `PATCH .../tags` already did.
   - **Tests.** Interleaving tests hold a conditional PATCH inside its window and send
-    batch-tags, `DELETE` or a create. A stand-in for `_version_lock` announces any thread that
-    has to wait for it, so both outcomes are observed events, not timeouts. Another records
-    whether the file lock is already held when `_version_lock` is entered, which pins the
-    order the two are taken in. A create in a second process, made while the test holds the
-    dataset's lock stripe, reports each existence check it makes, so a check made before the
-    file lock is an observed event too.
-- **A read no longer stalls the service while a writer holds the store's lock.** Every
-  `GET /v1/datasets/{dataset_id}` and artifact download records an access, and `record_access`
-  ran on the event loop, waiting for the process-global `_version_lock` and the file lock. In
-  0.16.0 a named create held `_version_lock` for its whole save, so a read during one stalled
-  every request, `/v1/health` included, until every save queued ahead of the read had finished --
-  seconds, for a large dataset. A read now hands its access to a thread of its own and answers
-  without waiting for it, and nothing on the event loop waits for either lock.
-  - `GET /{dataset_id}/access` waits for the accesses already handed over, so it counts every
-    read answered before it.
-  - A recording that fails is logged by type only.
-  - A download whose own metadata read fails still records its access, as in 0.16.0, unless the
-    store refused the metadata as leading out of the root (below).
-- **A `*` wrapped in anything but spaces and tabs is malformed.** 0.16.0 matched `*` after
-  `str.strip()`, which also strips NBSP (0xA0), NEL (0x85) and the control characters
-  0x1C-0x1F. h11 passes all of those through; httptools refuses the control characters. So a
-  read answered `304` where the full body was owed, and a `PATCH` that should have failed closed
+    batch-tags or `DELETE`. A stand-in for `_version_lock` announces any thread that has to wait
+    for it, so both outcomes are observed events, not timeouts.
+- **A `*` wrapped in NBSP (0xA0) or NEL (0x85) is malformed.** 0.16.0 read it as `*`, because
+  `http_cache` matched `*` after `str.strip()`, which strips those obs-text bytes too. So a read
+  answered `304` where the full body was owed, and a `PATCH` that should have failed closed
   wrote. Both sites now strip RFC 9110 OWS, spaces and tabs, only. The tests send raw bytes
   through `httpx.ASGITransport`, because Starlette's TestClient re-encodes `0xA0` as UTF-8.
-- **A stored file that leads out of the storage root is a storage fault, not the caller's
-  error.** LocalFS's containment check raised `InvalidDatasetIdError`, so 0.16.0 answered it
-  with the caller's `400`. For a dataset whose metadata file was such a symlink, that refused a
-  download 0.15.0 served.
+- **A metadata file that leads out of the storage root is a storage fault, not the caller's
+  error.** LocalFS's containment check raised `InvalidDatasetIdError`, so for such a dataset
+  0.16.0's artifact route answered with the caller's `400`, where 0.15.0 served the artifact.
   - The check now raises `StorageContainmentError`, still a `ValueError` but not an
     `InvalidDatasetIdError`.
-  - The app's `ValueError` handler answers it with a generic `500`, logged by type only. The
-    routes answered it `400` "Invalid request parameters", and `/filter` answered `400` with the
-    error's text, which names the dataset id, as its detail. `/filter` now decodes its cursor
-    before calling the store, so the cursor's own error keeps its `400` and detail, and no store
-    error's text reaches a detail. Two routes answer the batch as usual: batch delete lists such
-    an id in `not_found`, and batch-create reports the item failed.
-  - Only a file that leads out of the root is a `500`. A metadata file that does not parse is
-    still answered `400` "Invalid request parameters", as through 0.16.0: a known issue.
-  - The artifact route serves a dataset whose metadata file leads out of the root without a
-    validator, and records no access, because recording one reads the same metadata. 0.15.0
-    tried, and asyncio logged a traceback carrying the dataset id on every download.
-  - A conditional request for it skips the `exists()` gate, which consults the same metadata,
-    and is judged after the open, as for an orphan.
-  - An `.npz` that leads out of the root is still refused, now with the `500`.
-  - One such file fails `/filter`, `/stats`, `/versions`, `/latest`, expired-dataset cleanup and
-    every named create for the whole store: each reads every dataset's metadata.
+  - The artifact is served without a validator.
+  - A conditional request skips the `exists()` gate, which consults the same metadata, and is
+    judged after the open, as for an orphan.
+  - The other routes keep the `400` they gave through 0.15.0.
 - **0.16.0's entries for conditional requests misstated four things.** The section below is left
   as released; `docs/api/JUNIPER_DATA_API.md` and `docs/REFERENCE.md` state them correctly.
   - **Malformed.** A malformed field is one that is not `*` or a well-formed entity-tag list. The
@@ -173,23 +1225,91 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     breaking, because the same release removes `X_full` from the HF and Kaggle stores. The
     versioning policy in `docs/api/JUNIPER_DATA_API.md` now says the flag is the word in capitals,
     the form the renderer reads.
-- **The conditional-request tests pin what they did not.** Nothing tested any of these:
+- **The conditional-request tests pin what they did not.** Nothing tested either of these:
   - that the PATCH precondition runs under the cross-process lock. A check inside
     `_version_lock` but outside the `flock` passed all 1840 unit tests;
-  - that an empty `If-Match` is a `412`;
-  - the order the two locks are taken in. A taker that reverses it deadlocks against the
-    others, and every test of what a taker holds still passes.
+  - that an empty `If-Match` is a `412`.
 
-  Four verification scripts changed:
+  Three verification scripts changed:
   - **The non-vacuity harness.**
     `util/ad-hoc/2026-09-22_verify_conditional_request_tests_are_not_vacuous.py` now applies
-    eighty-nine mutations. Every test in `test_conditional_requests.py` is named by one, 100
-    of its 111 as a test that must go red.
+    fifty-three mutations. Every test in `test_conditional_requests.py` is named by one, 58 of
+    its 69 as a test that must go red.
   - **The equivalence script.** `util/ad-hoc/2026-09-23_verify_entity_tag_list_regex_equivalence.py`
-    adds a structured sweep over lists of up to twelve elements, whitespace-only elements at
-    every position among them, with 0 mismatches in 3,495,583 inputs.
+    adds a structured sweep over lists of up to twelve elements, with 0 mismatches in 3,495,076
+    inputs.
   - **Two new scripts beside them** re-derive the harness's coverage counts and show that the
     sweeps catch long-list mutants.
+- **`FailedAuthThrottle` no longer grows its table by one entry per distinct client**
+  (`juniper_data/api/security.py`). `check()` is documented as a read-only probe, but `_failures`
+  was a `defaultdict(lambda: (0, 0.0))`, so `self._failures[client_ip]` inserted an entry for every
+  unseen source IP. `SecurityMiddleware` calls `check()` on every non-exempt request before
+  authentication, while pruning (`_maybe_cleanup`, including the 10,000-entry `_MAX_ENTRIES` cap)
+  runs only from `record_failure()`. Under open auth or valid-key traffic nothing calls
+  `record_failure()`, so the table grew without bound for the life of the process.
+  - **Fix.** `_failures` is a plain `dict`, and `check()` and `record_failure()` both read
+    `self._failures.get(client_ip, (0, 0.0))`, so only a recorded failure allocates. The
+    `defaultdict` import is gone; nothing else in the module used it.
+  - **Pin.** `test_check_never_allocates_an_entry` (`juniper_data/tests/unit/test_middleware.py`)
+    probes 1,000 distinct IPs and requires an empty table, then exactly one entry after one
+    `record_failure()`. Against the old code it fails with `assert 1000 == 0`.
+  - The copies in juniper-service-core and juniper-cascor carry the same defect and get the same
+    fix in their own repos, each pinned by its own test.
+- **`docs/REFERENCE.md` called the `Sequence Safety` check advisory, "never required, never blocks
+  a merge".** The `main` ruleset (`juniper-data-rules`, id `14748749`) requires that context, so a
+  red run blocks merge. `sequence-safety.yml` is a standalone workflow, so its job is absent from
+  `ci.yml`'s Quality Gate `needs:`, and a green Quality Gate does not mean a PR is mergeable. #393
+  corrected the workflow header on 2026-09-11; this corrects what it left:
+  - the workflow-table row, now marked **Required** and linked to a new section, Sequence Safety
+    (required check), with the ruleset query, the Quality Gate distinction, and the waivers. The
+    `Allow-Symbol-Loss:` / `Allow-Docs-Rewrite:` commit trailers are what the post-merge
+    `main-verify.yml` honours. The Overtoad labels `allow-symbol-loss` / `docs-rewrite` demote the
+    matching per-PR screen to WARN-only and do not reach the post-merge net;
+  - the Main Verify row, which called that net advisory. It runs after the merge, so it is not a
+    PR status check and cannot block the merge; a finding turns its run red and upserts a tracking
+    issue;
+  - two leftover "advisory" comments in `sequence-safety.yml` and one in `main-verify.yml`
+    (comments only; the job name stays `Sequence Safety`);
+  - `docs/ci_cd/CICD_MANUAL.md` § Quality Gate, which presented the Quality Gate as the merge gate.
+    It now says the ruleset requires contexts outside the gate's `needs:`.
+
+### Security
+
+- **A non-ASCII `X-API-Key` is a 401, not a 500 that hands Sentry the real key**
+  (`juniper_data/api/security.py`). `APIKeyAuth.validate` compared `str` with
+  `hmac.compare_digest`, which raises `TypeError` when either side holds a non-ASCII character.
+  Starlette decodes header bytes as latin-1, so any byte above 0x7f reaches `validate` as one. The
+  validation of juniper-canopy#683 (2026-09-24) sent an anonymous `X-API-Key: \xa0`, which both
+  uvicorn parsers pass. It had three consequences:
+  - The `TypeError` escaped `SecurityMiddleware`'s `except HTTPException`, so the caller got a
+    **500** instead of a 401.
+  - Only a 401 records a failure, so a flood of such keys was **never throttled** by
+    `FailedAuthThrottle`.
+  - Under Sentry's default `include_local_variables=True`, the error event carried the loop's
+    `candidate`, the **real configured key**.
+
+  Both sides are now compared as UTF-8 bytes. The encoding uses `surrogatepass`, the one built-in
+  error handler that is both total and injective: a lone surrogate (from a JSON-decoded
+  `JUNIPER_DATA_API_KEYS`, say) encodes instead of raising, and no two distinct strings share
+  bytes. So `validate` matches exactly when the strings are equal. `surrogateescape` raises on
+  `"\ud800"` and maps `"\xe9"` and `"\udcc3\udca9"` to the same bytes. The keys stay in a `list`,
+  and juniper-ml's `tests/test_service_fork_drift.py` markers (`blank-api-key-filter`,
+  `nonshortcircuit-key-compare`) are unchanged. The Overtoad ruling "Fix everywhere now" (2026-09-24),
+  landing the same compare in juniper-service-core and juniper-cascor.
+  **Sentry:** juniper-data configures Sentry only through juniper-observability's
+  `configure_sentry` (`juniper_data/api/app.py`), so there is no local setting to change. It
+  inherits `include_local_variables=False` from the juniper-observability release that carries
+  it, once the `juniper-observability>=0.4.0` floor is raised to that release.
+  Pinned by 61 new tests in `juniper_data/tests/unit/test_security.py`, in two classes marked
+  `unit` so that CI's `-m "unit and not slow"` lane runs them. `TestAPIKeyAuth` is unmarked, so a
+  test added there would never run in CI. `TestNonAsciiApiKey` covers the non-ASCII mismatch, a
+  7x7 equality matrix built to separate the candidate encodings, and the `Request`-level 401.
+  `TestNonAsciiApiKeyThroughTheApp` drives `create_app` with auth on and checks that a raw-byte
+  header is a 401 and that ten such failures earn a 429. Reverting to the `str` compare fails 60
+  of them, the app tests with `assert 500 == 401`. `surrogateescape` fails 15 and strict UTF-8
+  fails 33 (juniper-ml's `util/ad-hoc/2026-09-24_bytes_compare_sentry_locals_verify.py`).
+  `test_validate_uses_constant_time_comparison` now expects the bytes that `compare_digest`
+  receives.
 
 ## [0.16.0] - 2026-09-23
 
@@ -197,7 +1317,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A release now notifies the repos that install juniper-data from PyPI**
   (`.github/workflows/notify-consumers.yml`, new; `publish.yml` gains a `notify-consumers` job
-  after `pypi`). This is juniper-recurrence#178, and the owner picked cross-repo dispatch. A
+  after `pypi`). This is juniper-recurrence#178, and the Overtoad picked cross-repo dispatch. A
   consumer lane scoped to its own paths can't see a break that arrives through this package:
   decision 11 (#369) broke all seven juniper-recurrence bench datasets, and that lane reported
   success for 15 days. Once the PyPI job succeeds, the new job fires `repository_dispatch`
@@ -210,7 +1330,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   already accepted the release**, so the `pypi` job, not the run, is the publish verdict.
 
 - **The container image can generate `equities` and `equities_seq` datasets** (#421). This was
-  an owner decision on 2026-09-22. `requirements.lock` was compiled with
+  an Overtoad decision on 2026-09-22. `requirements.lock` was compiled with
   `--extra api --extra observability --extra mnist` only. pandas reached the image through the
   mnist chain, but yfinance never did, so `EQUITIES_DEPS_AVAILABLE` was `False` and every
   `equities` / `equities_seq` request raised `ImportError(install_hint())`. The image built,
@@ -235,11 +1355,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from source. **Generating equities data makes outbound calls to Yahoo Finance and SEC EDGAR
   from the container.** Published images pick this up at the next release.
 
-- **`ETag`s and conditional requests on the three single-dataset reads** (APD-DATA-017, owner
+- **`ETag`s and conditional requests on the three single-dataset reads** (APD-DATA-017, Overtoad
   rulings 2026-09-11 and 2026-09-23). `GET /v1/datasets/{dataset_id}` and `GET /v1/datasets/latest`
   carry a STRONG tag, the SHA-256 of the exact response body; `GET /v1/datasets/{dataset_id}/artifact`
   carries a WEAK one, `W/"<checksum>"` -- the 2026-09-11 ruling asked for strong on the premise that
-  the stored checksum hashes the served bytes, and it does not (see below), so the owner re-ruled. Preconditions follow RFC 9110 §13.2.2: `If-Match` first, compared strongly, a failure
+  the stored checksum hashes the served bytes, and it does not (see below), so the Overtoad re-ruled. Preconditions follow RFC 9110 §13.2.2: `If-Match` first, compared strongly, a failure
   answering `412 Precondition Failed`; then `If-None-Match` (a list, possibly over several header
   lines; `*`; `W/` tags compared weakly), a match answering `304 Not Modified` with no body. A field
   that is not a well-formed entity-tag list, or is longer than 8192 characters, is malformed: on a
@@ -302,7 +1422,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Cache-Control` and `Content-Location` response headers and their 304 / 412 responses. No
   generated client exists in the ecosystem; one generated from the old schema would see its model
   renamed.
-- **The API versioning policy is amended for 0.x** (owner ruling 2026-09-23;
+- **The API versioning policy is amended for 0.x** (Overtoad ruling 2026-09-23;
   `docs/api/JUNIPER_DATA_API.md` § API Versioning Strategy). It promised never to remove a response
   field within a major version, which this release does, as the defect-register rulings for this
   arc do knowingly. While juniper-data is `0.x`, `/v1` may change incompatibly, and every such
@@ -320,7 +1440,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entry deliberately left these two adapters out of decision 11. They cut **two** ways with no
   `X_val`, wrote the retired pair and stamped `generator_version="1.0.0"`, below the 3.0.0
   floor. The generator floor guard could not see them, because it enumerates
-  `juniper_data.generators` only. The owner ruled on 2026-09-22 to conform them. What changed:
+  `juniper_data.generators` only. The Overtoad ruled on 2026-09-22 to conform them. What changed:
   - `load_hf_dataset` / `load_kaggle_dataset` return exactly `X_train`, `y_train`, `X_val`,
     `y_val`, `X_test`, `y_test`. They carve like the other real-data sources (`mnist`,
     `csv_import`, `arc_agi`), through `resolve_partition_counts` + `split_three_way`, with
@@ -464,7 +1584,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to `csv_import`, `equities` and `equities_seq` (which inherits `EquitiesParams`).
 
   **This REVERSES a deliberate, documented, test-pinned rule.** "A client cannot opt *out* of the
-  operator's choice" was the design until the owner ruled on 2026-09-09 that refusing partial data
+  operator's choice" was the design until the Overtoad ruled on 2026-09-09 that refusing partial data
   is a **caller** right — the partial-data contract's "option 3", fail the load completely. The
   three `or settings.*` sites became
   `settings.X if params.allow_truncation is None else params.allow_truncation`:
@@ -648,7 +1768,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `prompts/thread-handoff_automated-prompts/HANDOFF_2026-09-08_container-registry-rollout-wave-2-opened-and-the-cuda-class-in-three-shapes.md`.
 
 - **BREAKING (contract): `equities` and `equities_seq` go to `generator_version` 4.0.0, and the
-  share history they serve is now causal.** Six owner rulings taken 2026-09-09, shipped together
+  share history they serve is now causal.** Six Overtoad rulings taken 2026-09-09, shipped together
   because each changes artifact content and the version is hashed into `dataset_id` -- which is the
   only thing stopping a cached artifact of the old shape from answering a request made against the
   new one. Every `equities` / `equities_seq` dataset ID changes once.
@@ -854,7 +1974,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **BREAKING (default): `fundamentals_fill` is now `"nan"`, was `"zero"`.** Owner decision,
+- **BREAKING (default): `fundamentals_fill` is now `"nan"`, was `"zero"`.** The Overtoad decision,
   2026-09-05.
 
   A `market_cap` of `0.0` is a value no listed company can have, and nothing downstream can tell it
@@ -895,7 +2015,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **A fourth rescue rung: `us-gaap:CommonStockSharesIssued`, annotated as its own degraded basis.**
-  Owner decision, 2026-09-05. It rescues the three tickers no other rung reaches.
+  The Overtoad decision, 2026-09-05. It rescues the three tickers no other rung reaches.
 
   **Issued is a different quantity, not a weaker measurement of the same one** — it includes
   treasury stock, so it is ≥ shares outstanding, materially so for a company that has bought back
@@ -1397,7 +2517,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Chunk size is `ARTIFACT_STREAM_CHUNK_SIZE` (1 MiB).
 
   **Out of scope, deliberately:** the `ETag` / conditional-GET half of the same primer passage
-  belongs to `APD-DATA-017`, which is part of the owner-routed REST group and is not touched here.
+  belongs to `APD-DATA-017`, which is part of the Overtoad-routed REST group and is not touched here.
   The `application/octet-stream` half was already fixed — `BINARY_MEDIA_TYPE` is `application/zip`
   and owns every call site.
 
@@ -1516,7 +2636,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **SEC-F01 boot-time auth-posture self-check (HO-2 class)**: the API lifespan now calls `enforce_auth_posture(settings.api_keys, require_auth=False, service_name="juniper-data")` from the new `juniper-service-core>=0.5.0,<0.6.0` dependency (`[api]` extra). An empty/blank `JUNIPER_DATA_API_KEYS` secret now produces a loud "running OPEN" WARNING at startup instead of silently serving unauthenticated behind a healthy health check. Escape hatch: `JUNIPER_SKIP_AUTH_POSTURE_CHECK=1`. A `JUNIPER_DATA_REQUIRE_AUTH` fail-closed flag is proposed as the owner-approved follow-up.
+- **SEC-F01 boot-time auth-posture self-check (HO-2 class)**: the API lifespan now calls `enforce_auth_posture(settings.api_keys, require_auth=False, service_name="juniper-data")` from the new `juniper-service-core>=0.5.0,<0.6.0` dependency (`[api]` extra). An empty/blank `JUNIPER_DATA_API_KEYS` secret now produces a loud "running OPEN" WARNING at startup instead of silently serving unauthenticated behind a healthy health check. Escape hatch: `JUNIPER_SKIP_AUTH_POSTURE_CHECK=1`. A `JUNIPER_DATA_REQUIRE_AUTH` fail-closed flag is proposed as the Overtoad-approved follow-up.
 - **SEC-F01 fail-closed flag `JUNIPER_DATA_REQUIRE_AUTH`** (`settings.require_auth`, default `false`): when `true`, the boot-time auth-posture check REFUSES startup (CRITICAL + `AuthPostureError`) if no real API key is configured, instead of only warning — the intended posture wherever secrets are provisioned (the composed juniper-deploy stack). The lifespan now passes `require_auth=settings.require_auth`.
 
 ## [0.10.0] - 2026-07-17

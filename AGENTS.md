@@ -4,8 +4,8 @@
 **Repository**: pcalnon/juniper-data
 **Author**: Paul Calnon
 **License**: MIT License
-**Version**: 0.16.0
-**Last Updated**: 2026-09-23
+**Version**: 0.19.1
+**Last Updated**: 2026-12-30
 
 ---
 
@@ -16,10 +16,10 @@ Directives whose **non-application destroys work**. Everything else in this file
 that already knows to look. Adding a new hazard here is legitimate — ratchet space out of a
 reference section in the same PR rather than waiving the budget gate.
 
-- **`/tmp/` is prohibited** as the home for any script that produces, modifies or analyzes
-  repository content — it is reaped when sessions, sandboxes or containers end, and the scripts are
-  irrecoverable. Scratch *data* there is fine; source files are not. Permanent utilities live in
-  `util/`, single-use ones in `util/ad-hoc/`. Full rule: § Script Placement.
+- **Nothing is ever written under `/tmp`** — no script and, since 2026-10-26, no scratch data
+  either: it is an aged tmpfs that deletes files still in use, and scripts left there are
+  irrecoverable. Temp files go in the gitignored `tmp/`. Permanent utilities live in `util/`,
+  single-use ones in `util/ad-hoc/`. Full rule: § Script Placement.
 - **`csv_import` refuses an over-cap source unless the caller opts in — never silently
   truncate.** Generation runs inside the request. A silent prefix is indistinguishable from a
   complete dataset (the same gap that let `arc_agi` persist zero samples). Default is refusal
@@ -28,7 +28,7 @@ reference section in the same PR rather than waiving the budget gate.
   `DatasetMeta.truncation` (`None` means complete). Cuts land on a record boundary. **A request
   may only lower the cap** (`min(request, deployment)`); `stat` is a pre-check, the read is the
   bound. **`allow_truncation` is a TRI-STATE** since APD-DATA-052 (`true` / `false` / `null`,
-  default `null` = defer to the deployment) — the owner reversed the old "a client cannot opt
+  default `null` = defer to the deployment) — the Overtoad reversed the old "a client cannot opt
   *out* of the operator's choice" rule, so an explicit `false` now refuses even where the
   deployment opted in. `max_bytes` still clamps: a caller may push a resource bound only toward
   more safety, which is the same direction `false` pushes. Do not "restore" the OR.
@@ -81,8 +81,8 @@ pytest juniper_data/tests/integration/
 # Run performance benchmarks
 pytest juniper_data/tests/performance/ --benchmark-enable -v
 
-# Run tests with coverage (uses source_pkgs from pyproject.toml)
-pytest juniper_data/tests/ --cov=juniper_data --cov-report=html --cov-report=term-missing --cov-fail-under=80
+# CI's test jobs as CI runs them, coverage gates included: docs/REFERENCE.md § Running Tests Locally
+python3 util/run_tests.py
 
 # Run a specific test file
 pytest juniper_data/tests/unit/test_spiral_generator.py -v
@@ -174,7 +174,7 @@ Naming conventions, layer-scoped constants, formatting rules and docstring style
 | Library | Purpose |
 |---------|---------|
 | `prometheus-client>=0.20.0` | Prometheus metrics exposition |
-| `sentry-sdk[fastapi]>=2.0.0` | Error tracking and monitoring |
+| `sentry-sdk[fastapi]>=2.35.0,<4` | Error tracking and monitoring |
 
 ### Development Dependencies (Optional: `pip install -e ".[dev]"`)
 
@@ -194,8 +194,7 @@ Naming conventions, layer-scoped constants, formatting rules and docstring style
 
 - `tests/unit/` -- Unit tests for individual components (30+ files)
 - `tests/integration/` -- Integration tests for full workflows (5 files)
-- `tests/performance/` -- Generator and storage benchmarks via pytest-benchmark (41 tests)
-- `tests/api/` -- API-specific tests (batch operations)
+- `tests/performance/` -- Generator and storage benchmarks via pytest-benchmark (41 tests; the daily `scheduled-tests.yml` lane runs them untimed, as a smoke run)
 - `tests/fixtures/` -- Golden dataset fixtures (NPZ archives + metadata JSON)
 - `conftest.py` -- Shared fixtures (default/custom SpiralParams, generated datasets, sample arrays)
 
@@ -239,18 +238,18 @@ pytest juniper_data/tests/performance/ --benchmark-enable --benchmark-compare
 ### Coverage
 
 - Aggregate minimum: 80% (enforced in `pyproject.toml` and CI)
-- Per-module minimum: 85% (enforced by `scripts/check_module_coverage.py` in CI)
+- Statement coverage per file 90%, per sub-module (directory, pooled) 95%: CI's `juniper-coverage-gap-map --enforce`
 - Source: `juniper_data` package (tests excluded from metrics)
 - Branch coverage enabled
 
-Reproduce the CI coverage gates locally (full suite — aggregate + per-module):
+Reproduce CI's unit lane and coverage gates locally (`COVERAGE_FAIL_UNDER=<n>` overrides 80):
 
 ```bash
 make coverage                 # convenience wrapper
-bash util/run_coverage.bash   # source of truth (mirrors .github/workflows/ci.yml)
+bash util/run_coverage.bash   # the script it wraps
 ```
 
-Gates: 80% aggregate (override with `COVERAGE_FAIL_UNDER=<n>`) plus the per-module floor enforced by `scripts/check_module_coverage.py`. Full suite by design; for a narrower run use plain `pytest`.
+The per-file gate needs `juniper-ci-tools`. `scripts/check_module_coverage.py` (also the pre-push hook) only warns below 85% per module. Details: [`docs/REFERENCE.md` § Coverage Gates](docs/REFERENCE.md#coverage-gates).
 
 ---
 
@@ -269,7 +268,7 @@ Each storage backend, its configuration, and the durability guarantee it does an
 - Enabled when `JUNIPER_DATA_API_KEYS` is set (comma-separated list)
 - Validated via `X-API-Key` request header
 - Docker secrets supported via `JUNIPER_DATA_API_KEYS_FILE`
-- Exempt paths: `/v1/health*`, `/docs`, `/openapi.json`, `/redoc`
+- Exempt paths: `/v1/health*`, `/metrics` (not the docs: APD-DATA-024)
 
 ### Rate Limiting
 
@@ -302,8 +301,8 @@ Each storage backend, its configuration, and the durability guarantee it does an
 
 ### API Documentation
 
-- `/docs` (Swagger) and `/redoc` endpoints available in development
-- Conditional: can be disabled via configuration for production deployments
+- `/docs` and `/redoc` are mounted only while no API key is set
+- `/openapi.json` is always served, behind the key once one is set
 
 ### Security Scanning (CI)
 
@@ -323,34 +322,7 @@ Each storage backend, its configuration, and the durability guarantee it does an
 
 ## Observability
 
-### Prometheus Metrics
-
-Enabled via `JUNIPER_DATA_METRICS_ENABLED=true`. Exposed at `/metrics`.
-
-| Metric | Type | Labels |
-|--------|------|--------|
-| `juniper_data_http_requests_total` | Counter | method, endpoint, status |
-| `juniper_data_http_request_duration_seconds` | Histogram | method, endpoint |
-| `juniper_data_dataset_generations_total` | Counter | generator, status |
-| `juniper_data_dataset_generation_duration_seconds` | Histogram | generator |
-| `juniper_data_datasets_cached` | Gauge | -- |
-| `juniper_data_build` | Info | version, python_version |
-
-### Structured Logging
-
-- `JuniperJsonFormatter` outputs structured JSON (timestamp, level, logger, message, service, request_id)
-- Configurable via `JUNIPER_DATA_LOG_FORMAT` (`text` or `json`)
-- Log levels: TRACE, VERBOSE, DEBUG, INFO, WARNING, ERROR, CRITICAL, FATAL
-
-### Sentry Integration
-
-- Optional via `JUNIPER_DATA_SENTRY_DSN`
-- Automatic release tagging, log capture, and trace collection
-
-### Request ID Propagation
-
-- `RequestIdMiddleware` injects `X-Request-ID` (UUID if not provided by caller)
-- Propagated via `ContextVar` for correlation across log entries
+The metrics this service exports, its structured-log format, Sentry wiring and request-ID propagation. Moved to [`docs/REFERENCE.md` § Observability Reference](docs/REFERENCE.md#observability-reference) — read it when working on this area.
 
 ---
 
@@ -363,7 +335,7 @@ All configuration uses the `JUNIPER_DATA_` environment variable prefix (via Pyda
 | `JUNIPER_DATA_HOST` | str | `127.0.0.1` | API server bind host |
 | `JUNIPER_DATA_PORT` | int | `8100` | API server bind port |
 | `JUNIPER_DATA_STORAGE_PATH` | str | `./data/datasets` | Local storage directory |
-| `JUNIPER_DATA_LOG_LEVEL` | str | `INFO` | Logging level |
+| `JUNIPER_DATA_LOG_LEVEL` | str | `INFO` | Level; modes: docs/REFERENCE.md § Logging |
 | `JUNIPER_DATA_LOG_FORMAT` | str | `text` | Log format (`text` or `json`) |
 | `JUNIPER_DATA_CORS_ORIGINS` | list | `[]` | Allowed CORS origins |
 | `JUNIPER_DATA_API_KEYS` | str | `None` | Comma-separated API keys (disabled if unset) |
@@ -436,9 +408,36 @@ juniper-deploy --> Docker Compose orchestration
 
 **Permanent utilities** live in `util/`. **Single-use / temporary / unfinished scripts** go in `util/ad-hoc/` (create on first use). See [`util/ad-hoc/README.md`](util/ad-hoc/README.md) for the per-script header / lifecycle conventions.
 
-`/tmp/` is **prohibited** as the home for any script that produces, modifies, or analyzes repository content. `/tmp/` is reaped when sessions / sandboxes / containers end, and scripts placed there are lost (irrecoverable). `/tmp/` remains fine as a scratch *workspace* for intermediate artifacts the script itself creates and reads — the prohibition is on script *source files*.
+`/tmp/` is **prohibited** as the home for any script that produces, modifies, or analyzes repository content. `/tmp/` is reaped when sessions / sandboxes / containers end, and scripts placed there are lost (irrecoverable). Since 2026-10-26 it is no scratch *workspace* either: nothing is written there at all (next section).
 
 This is an ecosystem-wide rule restated in the parent `Juniper/AGENTS.md` "Cross-Project Conventions" section. Motivating incident: irrecoverable loss of `phase4_consolidate.py` and `v2_citation_validate.py` from the juniper-ml requirements-snapshot effort.
+
+### Temporary files: `tmp/`, never `/tmp` (mandatory)
+
+**No file is ever written under `/tmp`** (nor `/var/tmp`) by this repo's scripts, tests, tools, services, sessions
+or agents (Overtoad directive, 2026-10-26). On the Linux host `/tmp` is a tmpfs that `systemd-tmpfiles-clean` ages
+daily (`q /tmp 1777 root root 10d`): a file untouched for ten days is deleted while still in use, and a reboot
+erases the rest. In the week to 2026-10-26 it emptied a live test stack's pid files and venv three times. macOS
+ages `/tmp` too.
+
+- This repo's temp root is its gitignored `tmp/`. `TMPDIR` points at the **primary** checkout's (it outlives any
+  worktree); a worktree-isolated session writes its own scratch files into its worktree's `tmp/`.
+- Sessions get `TMPDIR` from the juniper-ml launcher and a user-level SessionStart hook, so `tempfile`, `mktemp` and
+  pytest's `tmp_path` follow it.
+- In code: never a `/tmp/...` literal and never `${TMPDIR:-/tmp}`; tests use `tmp_path`; state another process must
+  find (pid files, run directories) lives at a fixed path under the primary's `tmp/` or `~/.local/state/`, never one
+  derived from `TMPDIR`.
+- Out of scope: GitHub-hosted CI runners and a container's own `/tmp`.
+- Ecosystem rule and rationale: `juniper-ml/notes/JUNIPER_2026-10-26_JUNIPER-ECOSYSTEM_REPO-TMP-DIRECTORY-CONVENTION.md`.
+- **The Overtoad rulings, 2026-10-26** (canonical: the note above): `juniper-check-doc-links` passes `--exclude tmp` and a
+  local Docker build's `.dockerignore` lists `tmp/`; pytest does not ignore it (no `norecursedirs`, `--ignore` or
+  `collect_ignore` names it). Full-tree repo copies and log-file copies may live there.
+  - A script that counts matches with `grep` or `find` chooses its scope deliberately: the repo with its `tmp/`
+    excluded, or `tmp/` alone; it searches both only for a stated edge case that needs both. Existing counting
+    scripts are to be modified to make that choice explicit, not left to `.gitignore` or a tool's defaults.
+  - **Retention.** A file a work arc writes to `tmp/` is kept until it is no longer needed, no work arc (its own
+    included) uses it, and it is no longer needed for documentation or reference, and, where needed, until it has
+    been archived in an appropriate non-temporary directory. Only then may it be deleted.
 
 ---
 
@@ -478,36 +477,7 @@ Example: `juniper-data--feature--add-generator--20260225-1430--973ae391`
 
 ### Quick Reference
 
-**Setup** (full procedure in `notes/WORKTREE_SETUP_PROCEDURE.md`):
-
-```bash
-cd /home/pcalnon/Development/python/Juniper/juniper-data
-git fetch origin && git checkout main && git pull origin main
-BRANCH_NAME="feature/my-task"
-git branch "$BRANCH_NAME" main
-REPO_NAME=$(basename "$(pwd)")
-SAFE_BRANCH=$(echo "$BRANCH_NAME" | sed 's|/|--|g')
-WORKTREE_DIR="/home/pcalnon/Development/python/Juniper/worktrees/${REPO_NAME}--${SAFE_BRANCH}--$(date +%Y%m%d-%H%M)--$(git rev-parse --short=8 HEAD)"
-git worktree add "$WORKTREE_DIR" "$BRANCH_NAME"
-cd "$WORKTREE_DIR"
-```
-
-**Cleanup** (full procedure in `notes/WORKTREE_CLEANUP_PROCEDURE_V2.md`):
-
-```bash
-# Phase 1: Push current work
-cd "$OLD_WORKTREE_DIR" && git push origin "$OLD_BRANCH"
-# Phase 2: Create new worktree BEFORE removing old (prevents CWD-trap)
-git fetch origin
-git worktree add "$NEW_WORKTREE_DIR" -b "$NEW_BRANCH" origin/main
-cd "$NEW_WORKTREE_DIR"
-# Phase 3: Create PR (do NOT merge directly to main)
-gh pr create --base main --head "$OLD_BRANCH" --title "<title>" --body "<body>"
-# Phase 4: Cleanup
-git worktree remove "$OLD_WORKTREE_DIR"
-git branch -d "$OLD_BRANCH"
-git worktree prune
-```
+The setup and cleanup command sequences (the two procedure notes above are the full source). Moved to [`docs/REFERENCE.md` § Worktree Quick Reference](docs/REFERENCE.md#worktree-quick-reference) — read it when working on this area.
 
 ### Rules
 

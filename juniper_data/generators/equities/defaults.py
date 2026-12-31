@@ -30,7 +30,7 @@ EQUITIES_DEFAULT_BASIS_PRICE_FIELD: Literal["close", "adj_close"] = "close"
 #   "nan"  -> leave NaN (honest; caller must handle)
 #   "drop" -> drop rows lacking shares (restricts the series to ~2009+)
 #
-# DEFAULT CHANGED "zero" -> "nan" (2026-09-05, owner decision). A market cap of
+# DEFAULT CHANGED "zero" -> "nan" (2026-09-05, Overtoad decision). A market cap of
 # 0.0 is a value no listed company can have, and nothing downstream can tell it
 # apart from a measurement: it survives every dtype, range and NaN check, and a
 # model trained on it learns from a number that was fabricated by a fill policy.
@@ -83,6 +83,10 @@ __all__ = [
     "EQUITIES_DEFAULT_USE_CACHE",
     "EQUITIES_DEFAULT_WEEK52_WINDOW",
     "EQUITIES_FEATURE_COLUMNS",
+    "EQUITIES_SEQ_DEFAULT_FEATURE_SET",
+    "EQUITIES_SEQ_FEATURE_SET_LEVELS",
+    "EQUITIES_SEQ_FEATURE_SET_LOG_RETURN_RANGE",
+    "EQUITIES_SEQ_LOG_RETURN_RANGE_COLUMNS",
 ]
 
 # Temporal split: train = earlier dates, test = later dates (per ticker).
@@ -135,7 +139,7 @@ EQUITIES_FEATURE_COLUMNS = [
     "total_shares",
     "market_cap",
     "cost_basis",
-    # ``adj_close`` was here, and is DELIBERATELY not any more (owner ruling 2026-09-09,
+    # ``adj_close`` was here, and is DELIBERATELY not any more (Overtoad ruling 2026-09-09,
     # register APD-DATA-041). It is still a perfectly good column to request explicitly; it is
     # not safe as a DEFAULT. ``yf.download(..., auto_adjust=False)`` -- which overrides
     # yfinance's own default of True, so that one argument is what creates the channel --
@@ -153,3 +157,22 @@ EQUITIES_FEATURE_COLUMNS = [
     "days_since_week52_low",
     "days_since_report",
 ]
+
+# ``equities_seq`` feature sets (``EquitiesSeqParams.feature_set``, juniper-data#560: R4 of juniper-ml's LMU
+# equities skill study).
+#
+#   "levels"            the 15 columns of ``EQUITIES_FEATURE_COLUMNS`` above. The default, unchanged.
+#   "log_return_range"  two scale-free columns built from the prices alone, in this order:
+#                         log_return  ln(close_t / close_{t-1}), close to close across the session gap; a
+#                                     ticker's FIRST row has no previous close and uses its own open,
+#                                     ln(close_0 / open_0)
+#                         log_range   ln(high_t / low_t)
+#
+# ``close`` is split-adjusted and not dividend-adjusted (the note beside ``adj_close`` above), so
+# ``log_return`` is a price return, not a total return: on an ex-dividend date it is lower than the
+# total return by about the dividend yield. The flat ``equities`` generator has no feature set: this is
+# a sequence-generator option only.
+EQUITIES_SEQ_FEATURE_SET_LEVELS = "levels"
+EQUITIES_SEQ_FEATURE_SET_LOG_RETURN_RANGE = "log_return_range"
+EQUITIES_SEQ_DEFAULT_FEATURE_SET: Literal["levels", "log_return_range"] = "levels"
+EQUITIES_SEQ_LOG_RETURN_RANGE_COLUMNS = ["log_return", "log_range"]

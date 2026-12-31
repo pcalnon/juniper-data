@@ -2,9 +2,9 @@
 
 ## Get juniper-data Tests Running in 5 Minutes
 
-**Version:** 0.4.2
+**Version:** 0.4.3
 **Status:** Active
-**Last Updated:** March 3, 2026
+**Last Updated:** November 30, 2026
 **Project:** Juniper - Dataset Generation Service
 
 ---
@@ -102,9 +102,13 @@ pytest --cov=juniper_data --cov-report=term-missing --cov-fail-under=80
 pytest --cov=juniper_data --cov-report=html
 # open htmlcov/index.html
 
-# Per-module coverage check (CI-level enforcement)
+# Pre-push coverage check (the coverage-check hook; CI does not run it)
 python scripts/check_module_coverage.py --run-tests
-# Enforces: 80% aggregate, 85% per-module
+# Fails below 80% aggregate; lists modules below 85% without failing
+
+# CI's per-file gate: 90% statement coverage per file, 95% pooled per sub-module
+pytest -m "unit and not slow" juniper_data/tests/unit --cov=juniper_data --cov-report=json:reports/coverage.json
+juniper-coverage-gap-map --coverage-json reports/coverage.json --enforce   # pip install "juniper-ci-tools>=0.10.1,<0.12.0" (the [test] extra installs it)
 ```
 
 ---
@@ -129,6 +133,6 @@ python scripts/check_module_coverage.py --run-tests
 
 ---
 
-**Last Updated:** March 3, 2026
-**Version:** 0.4.2
+**Last Updated:** November 30, 2026
+**Version:** 0.4.3
 **Status:** Active

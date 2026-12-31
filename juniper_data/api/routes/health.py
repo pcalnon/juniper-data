@@ -16,6 +16,7 @@ and seed-03).
 """
 
 import asyncio
+import logging
 import time
 from pathlib import Path
 
@@ -24,6 +25,8 @@ from fastapi import APIRouter, Request, Response
 from juniper_data import __version__, provenance
 from juniper_data.api.models.health import DependencyStatus, ReadinessResponse
 from juniper_data.api.settings import Settings, get_settings
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["health"])
 
@@ -45,19 +48,26 @@ def _settings_from_request(request: Request) -> Settings:
 # "alive"}`` could not.
 LIVENESS_TICK_BUDGET_MS = 250
 
+# The whole of what a caller is told when the tick raises; the exception is logged.
+LIVENESS_TICK_RAISED = "liveness tick raised an exception; see the service log"
+
 # R1.2: header surfaces readiness state to ``kubectl describe pod`` /
 # ``curl -I`` without requiring body parsing.
 READINESS_HEADER = "X-Juniper-Readiness"
 
 
-def _liveness_tick(settings: Settings) -> None:
+def _liveness_tick(settings: Settings) -> str | None:
     """Run the juniper-data liveness tick.
 
     Pure in-process work: confirms the configured storage path resolves to
-    a directory. Raises if it does not.
+    a directory. Returns ``None`` when it does, and otherwise why not, in
+    words that are safe to return to an unauthenticated caller: the path
+    itself goes to the log.
     """
     if not Path(settings.storage_path).is_dir():
-        raise RuntimeError(f"storage path not a directory: {settings.storage_path}")
+        logger.warning("liveness tick failed: storage path is not a directory: %s", settings.storage_path)
+        return "storage path is not a directory"
+    return None
 
 
 # PERF-JD-01: short-lived cache for the readiness probe's dataset count.
@@ -155,14 +165,19 @@ async def liveness_probe(request: Request, response: Response) -> dict:
     settings = _settings_from_request(request)
     started = time.perf_counter()
     try:
-        _liveness_tick(settings)
-    except Exception as exc:  # noqa: BLE001 — health probe must surface every failure
+        failure = _liveness_tick(settings)
+    except Exception:  # noqa: BLE001 — health probe must surface every failure
+        # This route answers without authentication, and an exception's text can
+        # name a path, a host or a credential: it goes to the log, not the caller.
+        logger.exception("liveness tick raised")
+        failure = LIVENESS_TICK_RAISED
+    if failure is not None:
         duration_ms = int((time.perf_counter() - started) * 1000)
         response.status_code = 503
         return {
             "status": "unresponsive",
             "tick": "juniper-data",
-            "error": str(exc),
+            "error": failure,
             "duration_ms": duration_ms,
         }
 
@@ -211,13 +226,13 @@ async def readiness_probe(request: Request, response: Response) -> ReadinessResp
         DependencyStatus(
             name="Dataset Storage",
             status="healthy",
-            message=f"{storage_path} ({dataset_count} datasets)",
+            message=f"{dataset_count} datasets",
         )
         if is_dir
         else DependencyStatus(
             name="Dataset Storage",
             status="unhealthy",
-            message=f"{storage_path} not found or not a directory",
+            message="storage path not found or not a directory",
         )
     )
 
@@ -225,6 +240,8 @@ async def readiness_probe(request: Request, response: Response) -> ReadinessResp
     if storage_dep.status == "healthy":
         overall = "ready"
     else:
+        # The route answers without authentication: the path goes to the log, not the body.
+        logger.warning("Readiness: storage path %s not found or not a directory", storage_path)
         overall = "not_ready"
         response.status_code = 503
 

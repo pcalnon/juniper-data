@@ -5,12 +5,39 @@ from unittest.mock import MagicMock
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from juniper_data.api.security import (
     RATE_LIMITER_MAX_ENTRIES,
     APIKeyAuth,
     RateLimiter,
 )
+
+# CI's unit lane runs ``pytest -m "unit and not slow" juniper_data/tests/unit`` with ``--strict-markers``
+# and no auto-marking conftest, so an UNMARKED class here is silently DESELECTED -- collected, green
+# locally, and never run in CI. Four classes (44 tests) were, until 2026-11-09. The mark is on the
+# module, not on each class, so a class added later cannot repeat it.
+pytestmark = pytest.mark.unit
+
+# ``hmac.compare_digest`` raises ``TypeError`` on a ``str`` holding any non-ASCII character.
+# Starlette decodes header bytes as latin-1, so every byte above 0x7f reaches ``validate`` as
+# one: an anonymous ``X-API-Key: \xa0`` was a 500 whose Sentry event carried the comparison
+# loop's ``candidate`` -- the real configured key (found by the validation of
+# juniper-canopy#683, 2026-09-24).
+
+#: Header values as ``validate`` receives them. U+00A0 and U+0085 are the two the validation
+#: drove through both uvicorn parsers; the rest vary position and byte.
+_NON_ASCII_PRESENTED = ["\xa0", "\x85", "\xff", "v\xe1lid-key", "valid-key\xa0"]
+
+#: Raw header bytes, as a client sends them.
+_NON_ASCII_RAW = [b"\xa0", b"\x85", b"valid-key\xa0"]
+
+#: Strings chosen to separate the candidate encodings. "\ud800" is a lone HIGH surrogate --
+#: ``strict`` and ``surrogateescape`` both raise on it; "\udcc3\udca9" is what
+#: ``surrogateescape`` encodes to the same bytes as "\xe9". Only an encoding that is both
+#: total and injective gives ``validate(x) == (x in keys)`` for every pair below.
+_ENCODING_PROBES = ["valid-key", "cl\xe9", "\xe9", "\udcc3\udca9", "\ud800-key", "\udcff", "\U0001f511"]
 
 
 class TestAPIKeyAuth:
@@ -162,10 +189,10 @@ class TestAPIKeyAuth:
         from juniper_data.api import security as security_module
 
         auth = APIKeyAuth(["valid-key"])
-        calls: list[tuple[str, str]] = []
+        calls: list[tuple[bytes, bytes]] = []
         original = security_module.hmac.compare_digest
 
-        def spy(a: str, b: str) -> bool:
+        def spy(a: bytes, b: bytes) -> bool:
             calls.append((a, b))
             return original(a, b)
 
@@ -176,7 +203,66 @@ class TestAPIKeyAuth:
             security_module.hmac.compare_digest = original  # type: ignore[assignment]
 
         assert calls, "validate() must call hmac.compare_digest"
-        assert all(candidate == "valid-key" for _probe, candidate in calls)
+        # Both sides are compared as UTF-8 bytes (see TestNonAsciiApiKey below): a ``str``
+        # compare raises TypeError on non-ASCII input.
+        assert all(probe == b"probe-key" and candidate == b"valid-key" for probe, candidate in calls)
+
+
+class TestNonAsciiApiKey:
+    """A non-ASCII ``X-API-Key`` is a mismatch, never a ``TypeError``."""
+
+    @pytest.mark.parametrize("presented", _NON_ASCII_PRESENTED)
+    def test_non_ascii_presented_key_is_a_mismatch_not_an_exception(self, presented: str) -> None:
+        assert APIKeyAuth(["valid-key"]).validate(presented) is False
+
+    @pytest.mark.parametrize("configured", _ENCODING_PROBES)
+    @pytest.mark.parametrize("presented", _ENCODING_PROBES)
+    def test_validate_matches_exactly_when_the_strings_are_equal(self, configured: str, presented: str) -> None:
+        """The bytes compare must accept what ``==`` accepts: no raise, no collision."""
+        assert APIKeyAuth([configured]).validate(presented) is (presented == configured)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw", _NON_ASCII_RAW)
+    async def test_call_raises_401_on_a_non_ascii_header(self, raw: bytes) -> None:
+        """A real ``Request`` (not a mock) so the header takes Starlette's latin-1 decode."""
+        auth = APIKeyAuth(["valid-key"])
+        request = Request({"type": "http", "method": "GET", "path": "/", "headers": [(b"x-api-key", raw)], "client": ("testclient", 50000)})
+
+        with pytest.raises(HTTPException) as exc_info:
+            await auth(request)
+        assert exc_info.value.status_code == 401
+        assert "Invalid API key" in exc_info.value.detail
+
+
+class TestNonAsciiApiKeyThroughTheApp:
+    """The whole stack, from ``create_app`` with auth on, for a raw non-ASCII ``X-API-Key``.
+
+    ``raise_server_exceptions=False`` so that a regression reads as the 500 a caller would
+    see, not as the exception. Header values go in as ``bytes``, which httpx sends unencoded.
+    """
+
+    @pytest.fixture
+    def client(self, tmp_path) -> TestClient:
+        from juniper_data.api.app import create_app
+        from juniper_data.api.settings import Settings
+
+        return TestClient(create_app(settings=Settings(storage_path=str(tmp_path), api_keys=["valid-key"])), raise_server_exceptions=False)
+
+    @pytest.mark.parametrize("raw", _NON_ASCII_RAW)
+    def test_http_request_is_401_not_500(self, client: TestClient, raw: bytes) -> None:
+        response = client.get("/v1/generators", headers={"X-API-Key": raw})
+        assert response.status_code == 401
+        assert response.json() == {"detail": "Invalid API key."}
+
+    def test_failed_attempts_reach_the_throttle(self, client: TestClient) -> None:
+        """Only a 401 records a failure, so while this was a 500 a flood of it was never throttled.
+
+        The app's throttle runs at the default budget: ``DEFAULT_FAILED_AUTH_MAX_FAILURES`` (10)
+        failures per 60 s.
+        """
+        for _ in range(10):
+            assert client.get("/v1/generators", headers={"X-API-Key": b"\xa0"}).status_code == 401
+        assert client.get("/v1/generators", headers={"X-API-Key": b"\xa0"}).status_code == 429
 
 
 class TestRateLimiter:
@@ -407,17 +493,15 @@ class TestSecurityModuleFunctions:
         assert limiter1 is not limiter2
 
 
-@pytest.mark.unit
 class TestSecurityGateCoverage:
     """Deterministic (no-sleep) coverage of the security module's remaining branches.
 
-    The comprehensive ``TestAPIKeyAuth`` / ``TestRateLimiter`` /
-    ``TestSecurityModuleFunctions`` classes above are unmarked (and two of their
-    rate-limiter tests use ``time.sleep``), so they are excluded from the CI
-    ``unit and not slow`` lane. This class re-covers the same code paths for the
-    per-file coverage gate deterministically: the window-expiry reset uses a
-    seeded ``window_start`` and the capacity warning monkeypatches the module
-    ceiling instead of sleeping / allocating 8k entries.
+    Written while ``TestAPIKeyAuth`` / ``TestRateLimiter`` / ``TestSecurityModuleFunctions``
+    carried no ``unit`` mark, so CI's ``unit and not slow`` lane deselected them. The
+    module's ``pytestmark`` now runs them in that lane as well. This class still covers
+    a subset of their code paths without sleeping (two of ``TestRateLimiter``'s tests sleep
+    1.1 s): the window-expiry reset uses a seeded ``window_start`` and the capacity
+    warning monkeypatches the module ceiling instead of sleeping / allocating 8k entries.
     """
 
     def test_validate_true_when_disabled(self) -> None:

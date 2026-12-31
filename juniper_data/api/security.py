@@ -2,8 +2,8 @@
 
 import hmac
 import logging
+import math
 import time
-from collections import defaultdict
 from threading import Lock
 
 from cachetools import TTLCache
@@ -85,7 +85,9 @@ class APIKeyAuth:
             api_key: The API key to validate.
 
         Returns:
-            True if auth is disabled or key is valid, False otherwise.
+            True if auth is disabled or key is valid, False otherwise. A key
+            holding non-ASCII characters is compared like any other -- it is
+            never an exception.
         """
         if not self._enabled:
             return True
@@ -96,9 +98,24 @@ class APIKeyAuth:
         # in time proportional to the input length regardless of where a
         # mismatching byte appears, so iterating the full key list preserves
         # the constant-time property per key while still accepting on a match.
+        #
+        # Compared as BYTES. ``hmac.compare_digest`` raises ``TypeError`` on a ``str``
+        # holding any non-ASCII character, and Starlette decodes header bytes as
+        # latin-1, so an anonymous ``X-API-Key: \xa0`` used to raise right here: a 500
+        # instead of a 401, a failed attempt ``FailedAuthThrottle`` never counted, and
+        # -- under Sentry's default ``include_local_variables=True`` -- an error event
+        # carrying this frame's ``candidate``, the REAL configured key (found by the
+        # validation of juniper-canopy#683, 2026-09-24). ``surrogatepass`` rather than
+        # ``strict`` or ``surrogateescape``: it is the one built-in UTF-8 error handler
+        # that is both total (a lone surrogate, e.g. from a JSON-decoded
+        # ``JUNIPER_DATA_API_KEYS`` value, encodes instead of raising) and injective
+        # (``surrogateescape`` maps "\xe9" and "\udcc3\udca9" to the same bytes), so
+        # this matches exactly when the two strings are equal. Same change as
+        # juniper-service-core's canonical copy.
+        presented = api_key.encode("utf-8", "surrogatepass")
         matched = False
         for candidate in self._api_keys:
-            if hmac.compare_digest(api_key, candidate):
+            if hmac.compare_digest(presented, candidate.encode("utf-8", "surrogatepass")):
                 matched = True
         return matched
 
@@ -200,6 +217,31 @@ class RateLimiter:
         client_ip = request.client.host if request.client else "unknown"
         return f"ip:{client_ip}"
 
+    def _seconds_until_reset(self, now: float, window_start: float) -> int:
+        """Whole seconds until the window rolls over: rounded UP, never below 1.
+
+        This was ``int(...)``, which truncates toward zero, so a sub-second remainder
+        became ``0`` and the 429 went out with ``Retry-After: 0``: an instruction to retry
+        *immediately*, into a limiter that is certain to reject again. A client obeying
+        the header spins for the whole tail of every window. Any other remainder with a
+        fractional part was under-reported by up to a second, so the caller woke while the
+        window was still closed.
+
+        Rounding up is the only safe direction for this header: waiting a fraction of a
+        second too long costs the caller nothing, while waking a fraction too early
+        reproduces the defect. :meth:`check` returns on a rolled-over window before either
+        call, so the remainder here is always positive and ``ceil`` is already at least 1.
+        The floor of 1 is defensive, and keeps this formula the same as
+        :meth:`FailedAuthThrottle.check`'s.
+
+        The allowed path uses it too, because it feeds ``X-RateLimit-Reset``: the two
+        headers describe the same instant and should not disagree by a second.
+
+        juniper-service-core's ``RateLimiter._seconds_until_reset`` (APD-SVCCORE-004) is
+        the same formula; juniper-data keeps its own copy of the service-tier security code.
+        """
+        return max(1, math.ceil(self._window - (now - window_start)))
+
     def check(self, key: str) -> tuple[bool, int, int]:
         """Check if a request is allowed under rate limit.
 
@@ -231,11 +273,10 @@ class RateLimiter:
                 return (True, self._limit - 1, self._window)
 
             if count >= self._limit:
-                reset_in = int(self._window - (now - window_start))
-                return (False, 0, reset_in)
+                return (False, 0, self._seconds_until_reset(now, window_start))
 
             self._counters[key] = (count + 1, window_start)
-            return (True, self._limit - count - 1, int(self._window - (now - window_start)))
+            return (True, self._limit - count - 1, self._seconds_until_reset(now, window_start))
 
     def _warn_on_capacity_locked(self) -> None:
         """Log a one-shot warning when the rate-limiter cache nears capacity.
@@ -343,7 +384,7 @@ class FailedAuthThrottle:
         self._max_failures = max_failures
         self._window = window_seconds
         self._enabled = enabled
-        self._failures: dict[str, tuple[int, float]] = defaultdict(lambda: (0, 0.0))
+        self._failures: dict[str, tuple[int, float]] = {}
         self._lock = Lock()
         self._records_since_cleanup = 0
 
@@ -382,6 +423,13 @@ class FailedAuthThrottle:
         This is a read-only probe -- it does not consume budget. Budget is consumed only by
         :meth:`record_failure`, so a caller presenting valid credentials is never counted.
 
+        Nor does it allocate: an unseen source IP reads as ``(0, 0.0)`` without being inserted.
+        This runs on every non-exempt request *before* authentication, while pruning
+        (:meth:`_maybe_cleanup`, including the :attr:`_MAX_ENTRIES` cap) runs only from
+        :meth:`record_failure`. A lookup that inserted -- as ``defaultdict.__getitem__`` does --
+        would add one entry per distinct client and never remove it under open auth or
+        valid-key traffic, where nothing calls :meth:`record_failure`.
+
         Note this never fails open on error, because it is a security control rather than a
         fairness quota: a throttle that disables itself under stress hands an attacker a
         denial-of-protection primitive, where breaking the limiter is the cheapest first move.
@@ -397,11 +445,17 @@ class FailedAuthThrottle:
 
         now = time.time()
         with self._lock:
-            count, window_start = self._failures[client_ip]
+            count, window_start = self._failures.get(client_ip, (0, 0.0))
             if now - window_start >= self._window:
                 return (False, 0)  # Window rolled over; the old count no longer applies.
             if count >= self._max_failures:
-                return (True, max(1, int(self._window - (now - window_start))))
+                # Same direction as RateLimiter._seconds_until_reset. int() truncates, so
+                # 9.4s left would say 9 and a client obeying Retry-After would wake while
+                # this window is still closed. ``remaining`` is positive here (the roll-over
+                # check above returned for anything else), so ceil is already at least 1;
+                # the floor of 1 only keeps the two methods' formulas the same.
+                remaining = self._window - (now - window_start)
+                return (True, max(1, math.ceil(remaining)))
             return (False, 0)
 
     def record_failure(self, client_ip: str) -> None:
@@ -420,7 +474,7 @@ class FailedAuthThrottle:
                 self._maybe_cleanup()
                 self._records_since_cleanup = 0
 
-            count, window_start = self._failures[client_ip]
+            count, window_start = self._failures.get(client_ip, (0, 0.0))
             if now - window_start >= self._window:
                 self._failures[client_ip] = (1, now)
             else:

@@ -17,13 +17,13 @@
 #    Post-merge main-verification net (sequence-safety rollout plan Wave 2; ported from the
 #    juniper-ml pioneer via the published juniper-ci-tools package -- ml#873 / #880 / #1008,
 #    cascor#482). Runs AFTER a merge lands on main, so it fires no matter who merged or what
-#    they bypassed -- the bypass-proof compositional-loss net the per-PR advisory screen
+#    they bypassed -- the bypass-proof compositional-loss net the per-PR REQUIRED screen
 #    (sequence-safety.yml) cannot guarantee. The flood damage class was every-PR-green but
 #    serial same-file merges fused / silently deleted sibling content, and a deleted test
 #    cannot fail, so nothing per-PR saw it.
 #
 #    Unlike the juniper-ml pioneer (which invokes in-repo util/sequence_safety/ modules),
-#    this consumer installs the screens from PyPI (`juniper-ci-tools>=0.9.0,<0.10.0`) and
+#    this consumer installs the screens from PyPI (`juniper-ci-tools>=0.11.1,<0.12.0`) and
 #    drives the `juniper-symbol-loss-check` / `juniper-docs-additions-check` console scripts.
 #    The symbol screen is scoped to `--scope 'juniper_data/**'` (juniper-data's Python
 #    surface, incl. juniper_data/tests/); the docs screen uses the universal default cluster.
@@ -42,7 +42,7 @@
 #        open issue per red streak; each subsequent failing SHA COMMENTS on it. Dedup binds
 #        to the workflow's OWN authorship (creator=github-actions[bot] + exact title +
 #        .pull_request == null), never title alone -- a forgeable public title is not a trust
-#        boundary. NOT auto-closed on green (the owner closes it after adjudication). Also
+#        boundary. NOT auto-closed on green (the Overtoad closes it after adjudication). Also
 #        posts a non-blocking Slack summary (a missing SLACK_WEBHOOK_URL secret skips the
 #        step; a post failure never fails the run).
 #
@@ -112,7 +112,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python ${{ env.PYTHON_TEST_VERSION }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_TEST_VERSION }}
 
@@ -120,8 +120,10 @@ jobs:
         run: |
           python -m pip install --upgrade "pip>=26.1.1"
           # The sequence-safety screens ship in juniper-ci-tools (rollout plan Wave 0/1);
-          # >=0.8.0 is the first release carrying both console scripts + --scope.
-          pip install "juniper-ci-tools>=0.9.0,<0.10.0"
+          # 0.8.0 is the first release carrying both console scripts + --scope.
+          # The floor is 0.11.1: from 0.11.0 `Allow-Symbol-Loss` no longer waives a lost test, and from 0.11.1
+          # neither does `--advisory` (the allow-symbol-loss label). Only `Allow-Test-Loss` waives one.
+          pip install "juniper-ci-tools>=0.11.1,<0.12.0"
 
       - name: Resolve catch-up base
         id: base
@@ -296,7 +298,7 @@ jobs:
 
       - name: Upload sequence-safety report
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sequence-safety-report
           path: |
@@ -309,7 +311,7 @@ jobs:
   # notify (on failure only): a red main-verify must be LOUD. Upserts a STABLE-TITLE dedup tracking
   # issue -- ONE open issue titled "main-verify: post-merge verification failing" per red streak; each
   # subsequent failing SHA COMMENTS on it instead of opening a new issue. NOT auto-closed on green (the
-  # owner closes it after adjudication). Dedup binds to the workflow's own AUTHORSHIP
+  # Overtoad closes it after adjudication). Dedup binds to the workflow's own AUTHORSHIP
   # (creator=github-actions[bot] + exact title + .pull_request == null), never title alone -- a
   # forgeable public title is not a trust boundary (ml#928 review). Also posts a non-blocking Slack
   # summary (a missing SLACK_WEBHOOK_URL secret skips the step; a post failure never fails the run).
@@ -378,10 +380,10 @@ jobs:
               echo "history so it also clears this post-merge net."
               echo ""
               echo "_Auto-filed by .github/workflows/main-verify.yml. One issue per red streak; the"
-              echo "owner closes it after adjudication (NOT auto-closed on green)._"
+              echo "Overtoad closes it after adjudication (NOT auto-closed on green)._"
             } > issue-body.md
             echo "Opening the stable-title tracking issue"
-            # Bot-applied `main-verify` label: ensure it exists (idempotent, never clobbers owner
+            # Bot-applied `main-verify` label: ensure it exists (idempotent, never clobbers Overtoad
             # customization -- no --force), open the issue, then best-effort apply. The label is
             # operator filtering / defense-in-depth, never part of the dedup match above -- but a
             # failed CREATE must still fail this step loudly (the tracker is the point of notify).

@@ -5,6 +5,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from pydantic import ValidationError
 
 from juniper_data.api.app import create_app
 from juniper_data.api.constants import DEFAULT_RATE_LIMIT_WINDOW_SECONDS
@@ -38,9 +39,28 @@ class TestSettings:
         assert settings.port == 8100
 
     def test_default_log_level(self) -> None:
-        """Test default log level is set."""
-        settings = Settings()
-        assert settings.log_level == "INFO"
+        """The level and format are unset by default, so juniper-logging resolves them (INFO and text when nothing names one)."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("JUNIPER_DATA_")}
+        with patch.dict(os.environ, env, clear=True):
+            settings = Settings()
+            assert settings.log_level is None
+            assert settings.log_format is None
+
+    def test_log_level_and_format_are_read_from_the_environment_in_any_case(self) -> None:
+        """JUNIPER_DATA_LOG_LEVEL takes any name in juniper-logging's table, and an empty value is unset."""
+        with patch.dict(os.environ, {"JUNIPER_DATA_LOG_LEVEL": "status", "JUNIPER_DATA_LOG_FORMAT": "JSON"}):
+            settings = Settings()
+            assert (settings.log_level, settings.log_format) == ("status", "JSON")
+        with patch.dict(os.environ, {"JUNIPER_DATA_LOG_LEVEL": "", "JUNIPER_DATA_LOG_FORMAT": " "}):
+            settings = Settings()
+            assert (settings.log_level, settings.log_format) == (None, None)
+
+    @pytest.mark.parametrize(("field", "value"), [("log_level", "WARN"), ("log_level", "LOUD"), ("log_format", "yaml")])
+    def test_unknown_log_level_or_format_fails_at_startup(self, field: str, value: str) -> None:
+        """A name juniper-logging does not know is refused when Settings is built, not read as INFO or text."""
+        with pytest.raises(ValidationError) as raised:
+            Settings(**{field: value})
+        assert field in str(raised.value) and value in str(raised.value)
 
     def test_default_cors_origins(self) -> None:
         """Test default CORS origins is set."""
@@ -76,7 +96,7 @@ class TestSettings:
             assert settings.storage_path == "/env/path"
 
     def test_csv_import_bounds_are_settable_from_the_environment(self) -> None:
-        """The owner-required CLI / .env surface: JUNIPER_DATA_CSV_IMPORT_*."""
+        """The Overtoad-required CLI / .env surface: JUNIPER_DATA_CSV_IMPORT_*."""
         env = {k: v for k, v in os.environ.items() if not k.startswith("JUNIPER_DATA_")}
         env["JUNIPER_DATA_CSV_IMPORT_MAX_BYTES"] = "4096"
         env["JUNIPER_DATA_CSV_IMPORT_ALLOW_TRUNCATION"] = "true"

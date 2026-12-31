@@ -17,8 +17,8 @@ Three GET routes carry an ``ETag`` and honour ``If-Match`` / ``If-None-Match``:
   keys, the others do not) can change the served bytes and keep the hash. That is weak
   by RFC 9110 §8.8.1: "a validator is weak if it is shared by two or more representations
   of a given resource at the same time, unless those representations have identical
-  representation data". The owner ruled 2026-09-23 to say so rather than claim a strong one
-  the hash cannot back. ``If-None-Match`` compares weakly, so revalidation is unaffected;
+  representation data". The Overtoad ruled 2026-09-23 to say so rather than claim a strong
+  one the hash cannot back. ``If-None-Match`` compares weakly, so revalidation is unaffected;
   ``If-Match``, which compares strongly, can match an artifact only through ``*``.
   **Known gap, recorded for future work**: a truly strong artifact validator needs each
   store to record the SHA-256 of the exact bytes it writes -- a per-store change to every

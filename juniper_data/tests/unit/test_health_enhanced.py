@@ -117,9 +117,9 @@ class TestEnhancedReadinessEndpoint:
         (storage / "test2.npz").touch()
         response = client.get("/v1/health/ready")
         body = response.json()
-        assert "2 datasets" in body["dependencies"]["storage"]["message"]
+        assert body["dependencies"]["storage"]["message"] == "2 datasets"
 
-    def test_readiness_503_when_required_dep_unhealthy(self, monkeypatch):
+    def test_readiness_503_when_required_dep_unhealthy(self, monkeypatch, caplog):
         """R1.2 / seed-02: missing storage → 503 + status="not_ready" so LBs shed traffic."""
         monkeypatch.setenv("JUNIPER_DATA_STORAGE_PATH", "/nonexistent/path/datasets")
         settings = Settings(storage_path="/nonexistent/path/datasets")
@@ -132,6 +132,8 @@ class TestEnhancedReadinessEndpoint:
         assert body["status"] == "not_ready"
         assert body["dependencies"]["storage"]["status"] == "unhealthy"
         assert "not found" in body["dependencies"]["storage"]["message"]
+        assert "/nonexistent" not in response.text
+        assert "/nonexistent/path/datasets" in caplog.text
 
     def test_readiness_probe_cache_reuses_count_within_ttl(self, client, test_settings, tmp_path):
         """PERF-JD-01: a second readiness probe within the cache window must
@@ -213,6 +215,27 @@ class TestLivenessProbe:
         assert body["tick"] == "juniper-data"
         assert "storage path" in body["error"]
         assert isinstance(body["duration_ms"], int)
+        # The route is unauthenticated: it says what failed, not where the storage is.
+        assert "/nonexistent/path/datasets" not in response.text
+
+    def test_liveness_503_keeps_exception_text_out_of_the_body(self, client, monkeypatch, caplog):
+        """Security audit SEC-F35: a tick that raises → 503 with a fixed message; the exception's text is logged, not returned."""
+        from juniper_data.api.routes import health as health_module
+
+        def raising_tick(_settings):
+            raise OSError("cannot open /srv/private-volume/datasets on db.internal")
+
+        monkeypatch.setattr(health_module, "_liveness_tick", raising_tick)
+        with caplog.at_level("ERROR", logger=health_module.logger.name):
+            response = client.get("/v1/health/live")
+        assert response.status_code == 503
+        body = response.json()
+        assert body["status"] == "unresponsive"
+        assert body["tick"] == "juniper-data"
+        assert body["error"] == health_module.LIVENESS_TICK_RAISED
+        for fragment in ("private-volume", "db.internal", "OSError"):
+            assert fragment not in response.text
+        assert any(record.exc_info and "private-volume" in str(record.exc_info[1]) for record in caplog.records)
 
     def test_liveness_503_when_tick_exceeds_budget(self, client, monkeypatch):
         """R1.2 / seed-03: tick exceeding LIVENESS_TICK_BUDGET_MS → 503."""

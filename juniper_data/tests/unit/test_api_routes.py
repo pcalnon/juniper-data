@@ -537,7 +537,7 @@ class TestGeneratorAvailability:
         422 is deliberate: it is already on this API's surface (the app-level
         RequestValidationError handler answers 422), so the fix introduces no
         new status code -- which matters because ``APD-DATA-022``, the row that
-        would document one in ``responses={}``, is parked as an owner decision.
+        would document one in ``responses={}``, is parked as an Overtoad decision.
         """
         source = tmp_path / "big.csv"
         source.write_text("feature1,feature2,label\n" + "".join(f"{i}.0,{i + 1}.0,A\n" for i in range(40)))
@@ -707,7 +707,7 @@ class TestGeneratorAvailability:
     def test_create_dataset_truncation_survives_persist_and_stays_out_of_npz(self, client: TestClient, tmp_path: Path) -> None:
         """The annotation is permanent metadata; the artifact stays array-only.
 
-        ``persist=False`` only proves the HTTP response. The owner's obligation
+        ``persist=False`` only proves the HTTP response. The Overtoad's obligation
         is that a trainer loading the stored artifact months later -- who never
         saw this response -- still learns the data is a prefix, AND that the
         NPZ itself never grows a non-array ``truncation`` key (pop must happen
@@ -750,6 +750,26 @@ class TestGeneratorAvailability:
             # is "the truncation annotation is metadata and must not reach the NPZ";
             # writing the list as the TWO-way set would fail on a correct artifact.
             assert set(npz.files) <= {"X_train", "y_train", "X_val", "y_val", "X_test", "y_test", "X_full", "y_full"}
+
+    @pytest.mark.parametrize("generator", ["equities", "equities_seq"])
+    def test_create_dataset_refuses_drop_with_a_later_purchase_before_the_cache(self, client: TestClient, generator: str) -> None:
+        """W1.8: ``drop`` with ``purchase_date`` after ``start_date`` is a 400, decided before the cache.
+
+        The refusal lives in the params model, which the route validates BEFORE it hashes the
+        dataset id and looks it up, so an artifact minted before the rule existed cannot answer the
+        refused request. Both seams below raise if the request gets that far.
+        """
+        from juniper_data.api.routes.generators import GENERATOR_REGISTRY
+
+        generator_class = GENERATOR_REGISTRY[generator]["generator"]
+        request = {"generator": generator, "params": {"symbols": ["AAPL"], "fundamentals_fill": "drop", "start_date": "2015-01-01", "purchase_date": "2016-01-04"}, "persist": True}
+        with patch.object(InMemoryDatasetStore, "get_meta", side_effect=AssertionError("the cache was consulted for a refused request")), patch.object(generator_class, "generate", side_effect=AssertionError("generate ran for a refused request")):
+            response = client.post("/v1/datasets", json=request)
+
+        assert response.status_code == 400
+        detail = response.json()["detail"]
+        assert detail.startswith("Invalid parameters:")
+        assert "start_date 2015-01-01" in detail and "purchase_date 2016-01-04" in detail and "fundamentals_fill='drop'" in detail
 
 
 @pytest.mark.unit
@@ -816,11 +836,13 @@ def _create_spiral(client: TestClient, seed: int) -> str:
 class TestBatchEndpoints:
     """Cover the batch endpoints' error/edge branches in the unit lane.
 
-    ``juniper_data/tests/api/test_batch_operations.py`` exercises these routes,
-    but it lives under ``tests/api`` (``@pytest.mark.api``) which the CI
-    ``unit and not slow`` + ``juniper_data/tests/unit`` scope does not collect,
-    so the batch error paths were invisible to the per-file coverage gate. These
-    unit tests use the in-memory-store TestClient (no external services).
+    Written while ``test_batch_operations.py`` sat in ``juniper_data/tests/api/``
+    (``@pytest.mark.api``), which the CI ``unit and not slow`` +
+    ``juniper_data/tests/unit`` scope does not collect, so the batch error paths
+    were invisible to the per-file coverage gate. That module now sits in
+    ``juniper_data/tests/unit/`` with the ``unit`` mark and runs in this lane as
+    well. These tests still cover the error/edge branches with the
+    in-memory-store TestClient (no external services).
     """
 
     def test_batch_create_partial_success_on_http_error(self, client: TestClient) -> None:

@@ -78,7 +78,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        id: setup-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -92,9 +93,27 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.cache/pre-commit
-          key: pre-commit-${{ runner.os }}-${{ matrix.python-version }}-${{ hashFiles('.pre-commit-config.yaml') }}
+          # Keyed on the exact interpreter (3.14.11, not 3.14). pre-commit rebuilds every hook environment whose
+          # interpreter path is gone, and an exact key hit is never saved again, so a key on the minor version
+          # kept restoring the previous patch release's environments and rebuilt all of them on every run.
+          key: pre-commit-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('.pre-commit-config.yaml') }}
           restore-keys: |
-            pre-commit-${{ runner.os }}-${{ matrix.python-version }}-
+            pre-commit-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-
+
+      # Building shellcheck-py downloads the shellcheck binary from GitHub's release pages unauthenticated, and
+      # that download is sometimes refused (HTTP 403, juniper-cascor run 52010976874). Environments already built
+      # are kept between attempts, so a retry repeats only the one that failed (same fix as juniper-cascor#839).
+      - name: Install pre-commit hook environments
+        run: |
+          for attempt in 1 2 3; do
+            if pre-commit install-hooks; then
+              exit 0
+            fi
+            echo "::warning::pre-commit install-hooks failed (attempt ${attempt} of 3)"
+            sleep $((attempt * 20))
+          done
+          echo "::error::pre-commit install-hooks failed three times"
+          exit 1
 
       - name: Run pre-commit hooks
         run: |
@@ -115,19 +134,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
 
       # Wave 2 of the doc-link migration plan
       # (juniper-ml notes/JUNIPER_DOC_TOOLS_PYPI_MIGRATION_PLAN_2026-05-18.md):
-      # the validator is installed from PyPI instead of run from the
-      # inline scripts/check_doc_links.py copy. The inline copy stays in
-      # place through Wave 4 so this swap remains a one-line revert.
+      # the validator is installed from PyPI instead of run from an
+      # inline copy in scripts/. That copy has since been removed, so
+      # this step is no longer a one-line revert.
       - name: Install juniper-doc-tools
         run: |
           python -m pip install --upgrade "pip>=26.1.1"
-          pip install "juniper-doc-tools>=0.1.0,<0.2.0" "pyyaml>=6.0"
+          pip install "juniper-doc-tools>=0.1.0,<0.3.0" "pyyaml>=6.0"
 
       - name: Validate Documentation Links
         run: |
@@ -144,6 +163,7 @@ jobs:
             --exclude fixes \
             --exclude development \
             --exclude CHANGELOG.md \
+            --exclude tmp \
             --cross-repo skip
 
       # Catches the failure class that broke 3 juniper-X CIs on
@@ -158,7 +178,7 @@ jobs:
       - name: Install juniper-ci-tools (workflow-path + agents-md lints)
         run: |
           python -m pip install --upgrade "pip>=26.1.1"
-          pip install "juniper-ci-tools>=0.9.0,<0.10.0"
+          pip install "juniper-ci-tools>=0.9.0,<0.12.0"
 
       - name: Lint .github/workflows/ script paths
         run: |
@@ -212,7 +232,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
 
@@ -232,14 +252,22 @@ jobs:
   unit-tests:
     name: Unit Tests + Coverage (Python ${{ matrix.python-version }} on ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # METRICS-MON R3.7 / seed-(R1.3 design): macOS leg runs in
-    # continue-on-error mode for the initial 2-week soak (started
-    # 2026-04-30). The Linux legs remain required; the macOS leg
-    # surfaces platform-divergence failures (cross-platform rss_mb
-    # sampling, POSIX-only assumptions) without blocking PRs while
-    # we identify environment-specific issues. After the soak, flip
-    # the include block's ``experimental`` flag to false to make
-    # the macOS leg required.
+    # The macOS leg is REQUIRED, like the three Linux legs. METRICS-MON R3.7 / seed-(R1.3 design)
+    # added it as a continue-on-error soak (juniper-data#61), and juniper-data#63 ended the soak on
+    # 2026-05-01 by setting the include block's ``experimental`` flag to false, so a failing macOS
+    # leg fails the job. Ruleset 14748749 requires
+    # "Unit Tests + Coverage (Python 3.12 on macos-latest)" with the three Linux contexts (read
+    # 2026-10-29). The leg catches platform divergence: cross-platform rss_mb sampling, POSIX-only
+    # assumptions, and BSD tools (macOS `base64` has no `-w0`; juniper-data#467 and #498 both met it).
+    #
+    # The Python 3.15 leg is INFORMATIONAL: phase 1 of the ecosystem's 3.15 migration (Overtoad request,
+    # 2026-11-14) runs it so its results show, but it must block no merge. It is the only leg with
+    # ``experimental: true``, so this expression is true on it alone: a failure there leaves the
+    # job's result, which the Quality Gate reads as `needs.unit-tests.result`, unchanged, and the jobs
+    # that `needs: [unit-tests]` still run. Measured on juniper-data#538 (run 43655144734): with the
+    # 3.15 leg failed on purpose, the gate printed "Unit Tests: success" and build, integration-tests,
+    # dependency-docs and docker-build ran. Its context is not in the ruleset. Keep both until the
+    # Overtoad makes 3.15 a required version (phase 3 of the migration).
     continue-on-error: ${{ matrix.experimental == true }}
     needs: [pre-commit]
     strategy:
@@ -251,20 +279,30 @@ jobs:
           - os: macos-latest
             python-version: "3.12"
             experimental: false
+          # Informational, never required: see the comment above `continue-on-error`.
+          - os: ubuntu-latest
+            python-version: "3.15"
+            experimental: true
 
     steps:
       - name: Checkout Code
+        id: checkout-code
+        continue-on-error: ${{ matrix.experimental == true }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 1
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        id: set-up-python
+        continue-on-error: ${{ matrix.experimental == true }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
       - name: Install dependencies
+        id: install-dependencies
+        continue-on-error: ${{ matrix.experimental == true }}
         run: |
           echo "╔════════════════════════════════════════════════════════════╗"
           echo "║       JuniperData - Install Dependencies                   ║"
@@ -274,10 +312,14 @@ jobs:
           pip install ".[all]"
 
       - name: Create required directories
+        id: create-required-directories
+        continue-on-error: ${{ matrix.experimental == true }}
         run: |
           mkdir -p reports/junit reports/htmlcov
 
       - name: Run Unit Tests
+        id: run-unit-tests
+        continue-on-error: ${{ matrix.experimental == true }}
         run: |
           echo "╔════════════════════════════════════════════════════════════╗"
           echo "║       JuniperData - Unit Tests (Fast Only)                 ║"
@@ -297,6 +339,8 @@ jobs:
             --cov-report=json:reports/coverage.json
 
       - name: Enforce Aggregate Coverage Gate (${{ env.COVERAGE_FAIL_UNDER }}%)
+        id: enforce-aggregate-coverage-gate
+        continue-on-error: ${{ matrix.experimental == true }}
         run: |
           echo "╔════════════════════════════════════════════════════════════╗"
           echo "║   JuniperData - Aggregate Coverage Gate (${{ env.COVERAGE_FAIL_UNDER }}%)              ║"
@@ -305,6 +349,8 @@ jobs:
           python -m coverage report --fail-under=${{ env.COVERAGE_FAIL_UNDER }}
 
       - name: Enforce per-file coverage gate (blocking)
+        id: enforce-per-file-coverage-gate-blocking
+        continue-on-error: ${{ matrix.experimental == true }}
         # Per-file coverage rollout C-5 (juniper-ml
         # notes/JUNIPER_ECOSYSTEM_PER_FILE_COVERAGE_ROLLOUT_SCOPING_2026-06-30.md):
         # exit 1 if any source file's statement coverage < 90 OR a sub-module's
@@ -318,11 +364,15 @@ jobs:
           echo "║   JuniperData - Per-File Coverage Gate (>=90 file / >=95)   ║"
           echo "╚════════════════════════════════════════════════════════════╝"
 
-          pip install "juniper-ci-tools>=0.9.0,<0.10.0"
+          # The [test] extra's range (util/run_tests.py's ENGINE_REQUIREMENT), which the .[all]
+          # install above met, so this install keeps the juniper-ci-tools the tests ran with.
+          pip install "juniper-ci-tools>=0.10.1,<0.12.0"
           juniper-coverage-gap-map --coverage-json reports/coverage.json --enforce
 
       - name: Upload Coverage Artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        id: upload-coverage-artifacts
+        continue-on-error: ${{ matrix.experimental == true }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:
           name: coverage-report-py${{ matrix.python-version }}
@@ -332,7 +382,9 @@ jobs:
           retention-days: 30
 
       - name: Upload Coverage to Codecov
-        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f  # v7.0.0
+        id: upload-coverage-to-codecov
+        continue-on-error: ${{ matrix.experimental == true }}
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32  # v7.2.0
         if: matrix.python-version == '3.14'
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
@@ -342,12 +394,38 @@ jobs:
           fail_ci_if_error: false
 
       - name: Upload Test Results
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        id: upload-test-results
+        continue-on-error: ${{ matrix.experimental == true }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:
           name: unit-test-results-py${{ matrix.python-version }}
           path: reports/junit-unit.xml
           retention-days: 30
+
+      - name: Report the informational Python 3.15 result
+        # Python 3.15 is INFORMATIONAL (phase 1 of the 3.15 migration). On the 3.15 leg every step above
+        # carries `continue-on-error: ${{ matrix.experimental == true }}`, so a failing step neither stops
+        # this job nor turns its check red, and no merge, push or deployment waits on it. This step says
+        # what failed instead: a warning annotation, and a table in the job summary.
+        if: always() && matrix.experimental == true
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+          PY_LEG: ${{ matrix.python-version }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          steps = json.loads(os.environ["STEPS_JSON"])
+          leg = os.environ["PY_LEG"]
+          failed = [k for k, v in steps.items() if v.get("outcome") not in ("success", "skipped")]
+          rows = "\n".join(f"| `{k}` | {v.get('outcome')} |" for k, v in steps.items())
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(f"### Python {leg}: informational, blocks nothing\n\n| Step | Outcome |\n|---|---|\n{rows}\n")
+          if failed:
+              print(f"::warning title=Python {leg} (informational)::{len(failed)} step(s) failed on Python {leg}: {', '.join(failed)}. Nothing is blocked; see this job's summary.")
+          else:
+              print(f"::notice title=Python {leg} (informational)::every step passed on Python {leg}")
+          PY
 
   # ═══════════════════════════════════════════════════════════════════════════════════════════════
   # Build: Build sdist and wheel artifacts
@@ -362,7 +440,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Python 3.14
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.14"
           cache: pip
@@ -396,8 +474,19 @@ jobs:
           # what keeps this from passing on an empty wheel.
           python -c "import glob, zipfile; whl = glob.glob('dist/*.whl')[0]; bad = [n for n in zipfile.ZipFile(whl).namelist() if 'tests' in n.split('/')[:-1]]; assert not bad, f'{len(bad)} test-suite members in the wheel, e.g. {bad[:3]} - check the exclude in [tool.setuptools.packages.find]'; print('OK: no tests/ member in', whl)"
 
+      # Logging plan PR 3.2 (LR-33, LR-73): the precedence table runs against the wheel just built, installed
+      # into its own environment with its [api] dependencies, and the script fails unless the juniper_data it
+      # imports is the one in site-packages.
+      - name: Run the logging precedence table against the built wheel
+        run: |
+          python -m venv "${RUNNER_TEMP}/wheel-venv"
+          "${RUNNER_TEMP}/wheel-venv/bin/python" -m pip install --upgrade "pip>=26.1.1"
+          "${RUNNER_TEMP}/wheel-venv/bin/pip" install "$(ls dist/*.whl)[api]" pytest
+          cd "${RUNNER_TEMP}"
+          JUNIPER_DATA_TEST_WHEEL=1 "${RUNNER_TEMP}/wheel-venv/bin/python" "${GITHUB_WORKSPACE}/juniper_data/tests/unit/test_logging_precedence.py"
+
       - name: Upload build artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: build-artifacts
           path: dist/
@@ -416,12 +505,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Python ${{ env.PYTHON_TEST_VERSION }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ env.PYTHON_TEST_VERSION }}
 
       - name: Set up Conda (Miniforge)
-        uses: conda-incubator/setup-miniconda@8ee1f361103df19b6f8c8655fd3967a8ecb162d5  # v4.0.1
+        uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb  # v4.1.0
         with:
           miniforge-version: latest
           auto-activate-base: true
@@ -439,11 +528,13 @@ jobs:
       # console script from PyPI. See juniper-ml plan
       # notes/JUNIPER_CI_TOOLS_PYPI_MIGRATION_PLAN_2026-05-20.md.
       # The inline script will be removed in Wave 4.
+      # The range is the [test] extra's, which the .[all] install above pulled, so the
+      # dependency docs record the juniper-ci-tools the tests run with.
       - name: Install juniper-ci-tools
         shell: bash -l {0}
         run: |
           python -m pip install --upgrade "pip>=26.1.1"
-          pip install "juniper-ci-tools>=0.9.0,<0.10.0"
+          pip install "juniper-ci-tools>=0.10.1,<0.12.0"
 
       - name: Generate Dependency Documentation
         shell: bash -l {0}
@@ -454,7 +545,7 @@ jobs:
           juniper-generate-dep-docs
 
       - name: Upload Dependency Documentation
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: dependency-docs
           path: |
@@ -480,7 +571,7 @@ jobs:
           fetch-depth: 1
 
       - name: Set up Python ${{ env.PYTHON_TEST_VERSION }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ env.PYTHON_TEST_VERSION }}
           cache: pip
@@ -513,7 +604,7 @@ jobs:
             --junitxml=reports/junit-integration.xml
 
       - name: Upload Integration Test Results
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:
           name: integration-test-results
@@ -539,7 +630,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -553,7 +644,7 @@ jobs:
         run: mkdir -p reports/security
 
       - name: Run Gitleaks (Secrets Detection)
-        # gitleaks-action v2.3.9 explicitly rejects ``repository_dispatch``
+        # gitleaks-action (v2.3.9, and v3.0.0 at the pinned SHA) rejects ``repository_dispatch``
         # ("ERROR: The [repository_dispatch] event is not yet supported"),
         # which kills the entire Security Scans job whenever the workflow
         # is triggered by an upstream-published-event from juniper-ml.
@@ -561,16 +652,153 @@ jobs:
         # actually need secret scanning; the dispatch trigger is for
         # ecosystem-fanout test runs and doesn't introduce new commits to
         # scan.
-        if: github.event_name != 'repository_dispatch'
+        # A pull request is scanned by the two steps after this one instead:
+        # the action's own pull_request path never reaches past the pull
+        # request's 30th commit, and at any length its --first-parent walk
+        # drops what a merge brought in (see "Run Gitleaks over the pull
+        # request").
+        if: github.event_name != 'repository_dispatch' && github.event_name != 'pull_request'
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e  # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # gitleaks-action v2.3.9 ships as a Node.js 20 action.
-          # GitHub forces Node 24 on 2026-06-02; opt in now to eliminate
-          # the deprecation warning and ensure continued operation past
-          # the cutover. Drop this once gitleaks-action publishes a
-          # release pinned to node24 (upstream PR #215).
+          # v3.0.0's action.yml already declares `using: "node24"`, so this
+          # opt-in (added for v2.3.9's Node 20) no longer changes anything;
+          # drop it with the next edit of this step.
           FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+          # The engine version, stated rather than inherited: gitleaks-action
+          # v3.0.0 defaults to this same 8.24.3 (src/index.js at the pinned
+          # SHA), but a bump of the action SHA would change it silently.
+          # juniper_data/tests/unit/test_gitleaks_config.py pins it, and pins
+          # the pull-request install below to the same version.
+          GITLEAKS_VERSION: "8.24.3"
+        # What it scans (src/index.js / src/gitleaks.js at the pinned SHA):
+        # `push` scans `--no-merges --first-parent <first>^..<last>` across the
+        # push payload's commits (`-1` when it holds one); `schedule` and
+        # `workflow_dispatch` pass no --log-opts, so they scan EVERY commit
+        # reachable from every branch and tag of this fetch-depth-0 checkout.
+        # .gitleaks.toml and .gitleaksignore are auto-discovered at the repo
+        # root. Until 2026-10-25 .gitleaks.toml had no `[extend]` table, so
+        # this step ran with ZERO rules and could not fail.
+
+      - name: Install Gitleaks (pull request)
+        # The same engine the action installs, fetched by version and checked
+        # against the release's published SHA-256 (the linux_x64 line of
+        # gitleaks_8.24.3_checksums.txt) before anything runs it. A bump moves
+        # GITLEAKS_VERSION here and on the action step, and this digest,
+        # together: test_gitleaks_config.py pins all three. On PATH it is also
+        # the binary the Gitleaks config self-test runs on a pull request.
+        if: github.event_name == 'pull_request'
+        env:
+          GITLEAKS_VERSION: "8.24.3"
+          GITLEAKS_SHA256: "9991e0b2903da4c8f6122b5c3186448b927a5da4deef1fe45271c3793f4ee29c"
+        run: |
+          if [ "${RUNNER_OS}/${RUNNER_ARCH}" != "Linux/X64" ]; then
+            echo "::error title=Gitleaks::the pinned digest is for linux_x64, and this runner is ${RUNNER_OS}/${RUNNER_ARCH}"
+            exit 1
+          fi
+          asset="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          dest="${RUNNER_TEMP}/gitleaks-${GITLEAKS_VERSION}"
+          curl --fail --silent --show-error --location --retry 5 --retry-delay 5 --max-time 120 \
+            --output "${RUNNER_TEMP}/${asset}" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${asset}"
+          echo "${GITLEAKS_SHA256}  ${RUNNER_TEMP}/${asset}" | sha256sum --check --strict
+          mkdir -p "${dest}"
+          tar -xzf "${RUNNER_TEMP}/${asset}" -C "${dest}" gitleaks
+          echo "${dest}" >> "${GITHUB_PATH}"
+          "${dest}/gitleaks" version
+
+      - name: Run Gitleaks over the pull request (Secrets Detection)
+        # gitleaks-action v3.0.0 lists a pull request's commits with ONE
+        # unpaginated call, GET /repos/{owner}/{repo}/pulls/{n}/commits (30
+        # per page by default, oldest first), and scans
+        # `--no-merges --first-parent <first>^..<last>` across that page
+        # (src/gitleaks.js at the pinned SHA). Commit 31 onwards is never
+        # scanned, and because the walk starts from the page's last commit,
+        # --first-parent drops every commit a merge brought into the branch
+        # on a pull request of any length: on juniper-ml#1797 (88 commits) it
+        # scanned 12, and 11 of those were already on main. This step scans
+        # every commit in base..head from the event payload instead, with the
+        # action's detect flags (not its --no-merges --first-parent), the
+        # same auto-discovered .gitleaks.toml and .gitleaksignore, and the
+        # action's outcomes: a leak fails the step with 1, any other gitleaks
+        # failure with its own code.
+        # --remerge-diff (git 2.36 or later) gives each two-parent merge
+        # commit in the range a patch of what it changed beyond a plain
+        # re-merge of its parents, such as a conflict resolution, which
+        # `git log -p` alone prints for no merge commit; a clean merge prints
+        # nothing. git prints no such patch for an octopus merge (`diff:
+        # warning: Skipping remerge-diff for octopus merges.`), so the step
+        # refuses a range that holds one.
+        # The engine runs git through a filter that deletes the notes
+        # --remerge-diff writes into a merge's file headers (`remerge
+        # CONFLICT ...`, `remerge warning: ...`). gitleaks 8.24.3 parses the
+        # log with go-gitdiff v0.9.1, which ends a file header at a line it
+        # does not know and re-reads any preamble holding the word "commit"
+        # as a commit header. With the notes left in, a finding in the
+        # conflicted file was named b/<path>, and a note naming
+        # .pre-commit-config.yaml, or quoting a parent subject such as
+        # "pre-commit autoupdate", dropped the merge's SHA from that finding
+        # and every later one in the merge: their fingerprints were then
+        # file-scoped, and no .gitleaksignore entry could match them. In
+        # `git log -p` output no patch line and no commit-message line starts
+        # with "remerge ", so the filter deletes nothing the engine scans (8.24.3 runs
+        # git only for log -p and ls-remote --get-url; the filter edits every
+        # call's stdout, so an engine bump re-checks that list). It
+        # passes git's stderr through and, with pipefail, git's exit status:
+        # gitleaks fails on any git log stderr line, and reads the exit status
+        # of `git ls-remote --get-url` to tell a missing remote from a failure.
+        # fetch-depth: 0 above is what puts both SHAs in the checkout.
+        # juniper_data/tests/unit/test_gitleaks_config.py runs this shell
+        # against the real engine.
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_COMMITS: ${{ github.event.pull_request.commits }}
+        run: |
+          for sha in "${BASE_SHA}" "${HEAD_SHA}"; do
+            if ! [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+              echo "::error title=Gitleaks::'${sha}' is not a commit in this checkout, so the pull request cannot be scanned"
+              exit 1
+            fi
+          done
+          range="${BASE_SHA}..${HEAD_SHA}"
+          count="$(git rev-list --count "${range}")"
+          echo "Scanning ${count} commit(s) in ${range}; the pull request reports ${PR_COMMITS}."
+          if [ "${count}" != "${PR_COMMITS}" ]; then
+            echo "::warning title=Gitleaks::${range} holds ${count} commit(s), and the pull request reports ${PR_COMMITS}"
+          fi
+          octopus="$(git rev-list --count --min-parents=3 "${range}")"
+          if [ "${octopus}" != "0" ]; then
+            echo "::error title=Gitleaks::${range} holds ${octopus} octopus merge(s): --remerge-diff prints no patch for a merge of three or more parents, so what it changed itself cannot be scanned; replace it with two-parent merges"
+            exit 1
+          fi
+          real_git="$(command -v git)"
+          filter="${RUNNER_TEMP:?}/gitleaks-git-filter"
+          mkdir -p "${filter}"
+          cat > "${filter}/git" <<'FILTER'
+          #!/usr/bin/env bash
+          set -o pipefail
+          "${REAL_GIT:?}" "$@" | LC_ALL=C sed -e '/^remerge /d'
+          FILTER
+          chmod +x "${filter}/git"
+          mkdir -p reports/security
+          rc=0
+          REAL_GIT="${real_git}" PATH="${filter}:${PATH}" gitleaks detect --redact -v --exit-code=2 --report-format=sarif --report-path=reports/security/gitleaks.sarif --log-level=debug "--log-opts=--remerge-diff ${range}" || rc=$?
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            printf '### Gitleaks\n\n%s commit(s) scanned in %s; gitleaks exited %s.\n' "${count}" "${range}" "${rc}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          case "${rc}" in
+            0) ;;
+            2)
+              echo "::error title=Gitleaks::leaks detected in ${range}; the redacted findings are in this log and in reports/security/gitleaks.sarif"
+              exit 1
+              ;;
+            *)
+              echo "::error title=Gitleaks::gitleaks exited ${rc}, which is not a scan result"
+              exit "${rc}"
+              ;;
+          esac
 
       - name: Run Bandit (SAST)
         run: |
@@ -583,15 +811,20 @@ jobs:
           bandit -r juniper_data -x juniper_data/tests --confidence-level medium --severity-level medium
 
       - name: Upload Bandit SARIF to GitHub Security
-        # ``hashFiles`` returns empty when the file is absent; only attempt
-        # the upload when the SARIF actually exists. Combined with
-        # ``continue-on-error`` this keeps the job green even if a
-        # security-tools regression prevents bandit from emitting the file.
-        if: always() && hashFiles('reports/security/bandit.sarif') != ''
-        uses: github/codeql-action/upload-sarif@1c5b675653bb5c22dbe9b12b556ec555138e09fd  # v4.38.1
+        # The required `Bandit` check run is created by code scanning from
+        # this upload. On a PR the upload always runs, and a failure turns
+        # Security Scans red with the cause in this step's log, instead of
+        # leaving the PR waiting forever for a `Bandit` context that never
+        # posts. A missing SARIF counts as a failure there: it is how
+        # juniper-canopy#780's bandit, which wrote no file, went unnoticed.
+        # Every other event keeps the old tolerance: ``hashFiles`` skips the
+        # step when the file is absent, and a failed upload leaves the job
+        # green.
+        if: always() && (github.event_name == 'pull_request' || hashFiles('reports/security/bandit.sarif') != '')
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c  # v4.39.7
         with:
           sarif_file: reports/security/bandit.sarif
-        continue-on-error: true
+        continue-on-error: ${{ github.event_name != 'pull_request' }}
 
       - name: Run pip-audit (Dependency Vulnerabilities)
         run: |
@@ -601,10 +834,31 @@ jobs:
           pip install "juniper-data-client @ git+https://github.com/pcalnon/juniper-data-client.git@main"
           pip install ".[all]"
           pip freeze | grep -ivE "^juniper[-_]data" > reports/security/requirements.txt
-          pip-audit -r reports/security/requirements.txt --strict
+          # --ignore-vuln CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9): a crash in pillow's ImageMath integer
+          # divide and modulo. pillow 13.0.0 is the newest release and no release fixes it (2026-12-24).
+          # Neither juniper-data nor any dependency .[all] installs calls ImageMath. Drop the flag once
+          # a fixed pillow is out.
+          pip-audit -r reports/security/requirements.txt --strict --ignore-vuln CVE-2026-137940
+
+      - name: Gitleaks config self-test (real engine)
+        # The unit-test job runs this file too, but with no gitleaks binary its
+        # real-engine cases skip. Here the binary is on PATH (the action put it
+        # there, or on a pull request the Install Gitleaks step did), and
+        # GITLEAKS_PARITY_REQUIRED turns a missing binary into a failure
+        # instead of a skip, because a check that could not run is not a pass:
+        # the built-in ruleset must fire on a fabricated token through the
+        # auto-discovered .gitleaks.toml (the config is not vacuous), and the
+        # pull-request scan step's own shell must find a token in the 35th
+        # commit of a 35-commit range, and one that a merge commit itself
+        # added. After pip-audit, whose `.[all]` install brings pytest and the
+        # dependencies the test conftest imports.
+        if: github.event_name != 'repository_dispatch'
+        env:
+          GITLEAKS_PARITY_REQUIRED: "1"
+        run: python -m pytest juniper_data/tests/unit/test_gitleaks_config.py -v
 
       - name: Upload Security Reports
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
         with:
           name: security-reports
@@ -623,7 +877,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Python 3.14
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.14"
 
@@ -773,7 +1027,7 @@ jobs:
           fetch-depth: 0 # need the base tip to apply the no-worsening rule
 
       - name: Set up Python ${{ env.PYTHON_TEST_VERSION }}
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ env.PYTHON_TEST_VERSION }}
 
@@ -843,20 +1097,27 @@ jobs:
             exit 1
           fi
 
-          # Dependency docs: failure = error, skipped = OK
-          if [[ "${{ needs.dependency-docs.result }}" == "failure" ]]; then
+          # The four conditional lanes (dependency docs, security, integration tests, Docker
+          # build) pass on `success` or `skipped` and fail on anything else. `skipped` is the
+          # designed pass for a lane that does not run on every event. `cancelled` is not a
+          # pass: a lane cut short by a newer push or a manual cancel never finished. These
+          # tests used to be `== "failure"`, which let a cancelled lane read as PASSED
+          # (flood-3 §4). Each lane is also its own required context.
+
+          # Dependency docs: skipped = OK, failure or cancelled = error
+          if [[ "${{ needs.dependency-docs.result }}" != "success" && "${{ needs.dependency-docs.result }}" != "skipped" ]]; then
             echo "::error::Dependency documentation generation failed"
             exit 1
           fi
 
-          # Security should pass (but SARIF upload failures are allowed)
-          if [[ "${{ needs.security.result }}" == "failure" ]]; then
+          # Security should pass (but SARIF upload failures are allowed); skipped = OK, cancelled = error
+          if [[ "${{ needs.security.result }}" != "success" && "${{ needs.security.result }}" != "skipped" ]]; then
             echo "::error::Security scans failed"
             exit 1
           fi
 
-          # Integration tests: failure = error, skipped = OK (for feature branches)
-          if [[ "${{ needs.integration-tests.result }}" == "failure" ]]; then
+          # Integration tests: skipped = OK (for feature branches), failure or cancelled = error
+          if [[ "${{ needs.integration-tests.result }}" != "success" && "${{ needs.integration-tests.result }}" != "skipped" ]]; then
             echo "::error::Integration tests failed"
             exit 1
           fi
@@ -873,8 +1134,8 @@ jobs:
             exit 1
           fi
 
-          # Docker build: failure = error, skipped = OK (only runs on PRs and main/develop)
-          if [[ "${{ needs.docker-build.result }}" == "failure" ]]; then
+          # Docker build: skipped = OK (only runs on PRs and main/develop), failure or cancelled = error
+          if [[ "${{ needs.docker-build.result }}" != "success" && "${{ needs.docker-build.result }}" != "skipped" ]]; then
             echo "::error::Docker build and smoke test failed"
             exit 1
           fi
@@ -882,7 +1143,8 @@ jobs:
           echo "::notice::Quality Gate PASSED ✓"
 
   # ═══════════════════════════════════════════════════════════════════════════════════════════════
-  # Slow Tests: Run tests marked as slow (weekly or on-demand)
+  # Slow Tests: Run tests marked as slow (daily schedule or manual dispatch)
+  # A required context of ruleset 14748749; a pull request reports it skipped, which counts as passing.
   # ═══════════════════════════════════════════════════════════════════════════════════════════════
   slow-tests:
     name: Slow Tests
@@ -894,7 +1156,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.14"
           cache: pip
@@ -906,11 +1168,23 @@ jobs:
           pip install ".[all]"
 
       - name: Run Slow Tests
+        # pytest's exit status is the step's. This call used to end `|| echo "No slow tests found"`,
+        # so a failing slow test, a collection error and a run that selected no test all reported
+        # success on a required context (juniper-ml
+        # notes/JUNIPER_2026-10-08_JUNIPER-ECOSYSTEM_CURSOR-FLOOD-3-DISPOSITION.md §4). Exit 5 (no
+        # test selected) fails too, with an annotation naming it: a lane that runs nothing must not
+        # pass. The 2026-10-29 scheduled run selected 15 of 2,511 (`15 passed, 2496 deselected`), so
+        # the schedule stays green. juniper_data/tests/unit/test_slow_tests_step.py rehearses this shell.
         run: |
           echo "╔════════════════════════════════════════════════════════════╗"
           echo "║       JuniperData - Slow Tests                             ║"
           echo "╚════════════════════════════════════════════════════════════╝"
-          python -m pytest -m "slow" --verbose --timeout=600 || echo "No slow tests found"
+          rc=0
+          python -m pytest -m "slow" --verbose --timeout=600 || rc=$?
+          if [ "${rc}" -eq 5 ]; then
+            echo "::error title=Slow Tests::pytest selected no test marked slow (exit 5). A lane that runs nothing must not pass."
+          fi
+          exit "${rc}"
 
   # ═══════════════════════════════════════════════════════════════════════════════════════════════
   # Notify: Build status notification

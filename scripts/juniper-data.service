@@ -25,6 +25,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/Development/python/Juniper/juniper-data
+# Records go to stdout, which the journal keeps; no log file is opened. The directory is used only
+# if .env sets JUNIPER_DATA_LOG_MODE=custom: the default, ~/.local/state, is read-only here.
+Environment=JUNIPER_DATA_LOG_MODE=12factor
+Environment=JUNIPER_DATA_LOG_DIR=%h/Development/python/Juniper/juniper-data/logs
 EnvironmentFile=-%h/Development/python/Juniper/juniper-data/.env
 ExecStart=/opt/miniforge3/envs/JuniperData/bin/python -m juniper_data --host 0.0.0.0 --port 8100
 Restart=on-failure
@@ -32,13 +36,13 @@ RestartSec=5
 
 # Resource limits
 MemoryMax=2G
-CPUQuota=200%%
+CPUQuota=200%
 
 # Security hardening
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%h/Development/python/Juniper/juniper-data/logs
+ReadWritePaths=-%h/Development/python/Juniper/juniper-data/logs
 ReadWritePaths=%h/Development/python/Juniper/juniper-data/data
 PrivateTmp=true
 ProtectControlGroups=true

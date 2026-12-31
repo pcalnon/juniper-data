@@ -2,9 +2,9 @@
 
 ## juniper-data Test Configuration, Markers, and Fixtures
 
-**Version:** 0.4.3
+**Version:** 0.4.5
 **Status:** Active
-**Last Updated:** September 5, 2026
+**Last Updated:** November 15, 2026
 **Project:** Juniper - Dataset Generation Service
 
 ---
@@ -41,9 +41,11 @@ Every test must have exactly one scope marker:
 
 | Marker | Description | Usage Count | CI Behavior |
 |--------|-------------|-------------|-------------|
-| `unit` | Unit tests for individual components | ~171 | Every push, all Python versions |
-| `integration` | Integration tests for full workflows | ~19 | PRs and main/develop only |
-| `performance` | Performance and benchmarking tests | ~6 | Benchmarks disabled by default |
+| `unit` | Unit tests for individual components | ~171 | `ci.yml` `unit-tests` runs `-m "unit and not slow"` over `tests/unit/` on every run of the workflow (pull requests, pushes to `main` / `develop`, the daily schedule, manual and `data-client-updated` dispatch runs): Python 3.12-3.14 on Ubuntu and 3.12 on macOS, plus an informational Python 3.15 leg on Ubuntu that blocks no merge |
+| `integration` | Integration tests for full workflows | ~19 | `ci.yml` `integration-tests` runs `-m "integration and not slow"` over `tests/integration/` on pull requests and on runs on `main` / `develop`. `scheduled-tests.yml` runs `-m "slow or integration or performance"` daily |
+| `performance` | Performance and benchmarking tests | ~6 | `scheduled-tests.yml` runs `-m "slow or integration or performance"` daily over all of `juniper_data/tests/`, on Python 3.12-3.14 plus an informational 3.15 leg. `--benchmark-disable` in `addopts` keeps timing off, so each benchmark runs its function once: a smoke run that catches breakage, not slowdowns, and gates no pull request. Timed runs are local only (`--benchmark-enable`) |
+
+A lane selects by directory and by marker, so a test without the scope marker its lane asks for, or in a directory no pull-request lane collects, runs in no lane on a pull request. See [Test Categories](TESTING_MANUAL.md#test-categories).
 
 ### Behavioral Markers
 
@@ -210,8 +212,12 @@ Moving the LocalFS existence check into `_chunks` fails the eager-absence arms. 
 
 | Threshold | Value | Source | Enforcement |
 |-----------|-------|--------|-------------|
-| Aggregate | 80% | `COVERAGE_FAIL_UNDER` env var / `pyproject.toml` | CI `unit-tests` job, `--cov-fail-under` flag |
-| Per-module | 85% | `scripts/check_module_coverage.py` | CI `unit-tests` job, pre-push hook |
+| Aggregate | 80% | `COVERAGE_FAIL_UNDER` env var / `pyproject.toml` | CI `unit-tests` job (`python -m coverage report --fail-under`), pre-push hook |
+| Per file (statement coverage) | 90% | `juniper-coverage-gap-map` default | CI `unit-tests` job (`--enforce`) |
+| Per sub-module, i.e. directory (pooled statement coverage) | 95% | `juniper-coverage-gap-map` default | CI `unit-tests` job (`--enforce`) |
+| Per module | 85% | `scripts/check_module_coverage.py` | None: the pre-push hook prints `WARN` and does not fail. CI does not run the script |
+
+Details, and the commands that reproduce CI's per-file gate: [Coverage Gates](../REFERENCE.md#coverage-gates).
 
 ---
 
@@ -356,7 +362,7 @@ juniper_data/tests/          # Root test path (testpaths in pyproject.toml)
 | JUnit XML (integration) | `reports/junit-integration.xml` | CI `integration-tests` job |
 | Coverage HTML | `htmlcov/` | `--cov-report=html` |
 | Coverage XML | `coverage.xml` | `--cov-report=xml` |
-| Coverage JSON | `reports/coverage.json` | `check_module_coverage.py` |
+| Coverage JSON | `reports/coverage.json` | CI `unit-tests` job (`--cov-report=json:reports/coverage.json`), read by `juniper-coverage-gap-map`. `check_module_coverage.py` writes its own `coverage.json` at the repo root and deletes it |
 
 ---
 
@@ -452,6 +458,6 @@ Reverting the shape-count and classification-fallback fixes is expected to fail 
 
 ---
 
-**Last Updated:** September 5, 2026
-**Version:** 0.4.3
+**Last Updated:** November 15, 2026
+**Version:** 0.4.5
 **Maintainer:** Paul Calnon

@@ -2,9 +2,9 @@
 
 ## Comprehensive Testing Guide for juniper-data
 
-**Version:** 0.4.3
+**Version:** 0.4.5
 **Status:** Active
-**Last Updated:** September 5, 2026
+**Last Updated:** November 15, 2026
 **Project:** Juniper - Dataset Generation Service
 
 ---
@@ -55,10 +55,10 @@ juniper-data uses pytest as its test framework with a structured three-tier test
 Key characteristics:
 
 - **8 pytest markers** for granular test selection
-- **80% aggregate / 85% per-module** coverage enforcement
+- **80% aggregate / 90% per file / 95% per sub-module** coverage enforcement in CI (per file and per sub-module on statement coverage)
 - **60-second default timeout** per test (signal-based)
 - **Golden datasets** for reproducible generator validation
-- **Benchmarks disabled by default** to keep CI fast
+- **Benchmarks disabled by default** (`--benchmark-disable` in `addopts`); only the daily `scheduled-tests.yml` lane runs `tests/performance/`, untimed, as a smoke run
 
 ---
 
@@ -93,9 +93,11 @@ juniper_data/tests/
 
 | Category | Directory | Purpose | Timeout | CI Behavior |
 |----------|-----------|---------|---------|-------------|
-| **Unit** | `tests/unit/` | Isolated component validation | 60s | Every push, all Python versions |
-| **Integration** | `tests/integration/` | Cross-component workflows | 120s | PRs and main/develop only |
-| **Performance** | `tests/performance/` | Throughput benchmarks | 60s | Benchmarks disabled by default |
+| **Unit** | `tests/unit/` | Isolated component validation | 60s | `ci.yml` `unit-tests` runs `-m "unit and not slow"` over this directory on every run of the workflow (pull requests, pushes to `main` / `develop`, the daily schedule, manual and `data-client-updated` dispatch runs): Python 3.12-3.14 on Ubuntu and 3.12 on macOS, plus an informational Python 3.15 leg on Ubuntu that blocks no merge |
+| **Integration** | `tests/integration/` | Cross-component workflows | 120s | `ci.yml` `integration-tests` runs `-m "integration and not slow"` over this directory on pull requests and on runs on `main` / `develop`. `scheduled-tests.yml` runs `-m "slow or integration or performance"` daily |
+| **Performance** | `tests/performance/` | Throughput benchmarks | 60s | `scheduled-tests.yml` runs `-m "slow or integration or performance"` daily, untimed: a smoke run that gates no pull request (see [Performance Benchmarks](#performance-benchmarks)) |
+
+A lane selects by directory **and** by marker. `pyproject.toml` sets `--strict-markers`, and no `conftest.py` marks a test by its directory. So a test in `tests/unit/` without the `unit` mark, or in `tests/integration/` without the `integration` mark, is collected and then deselected: it passes locally and runs on no pull request. The two pull-request lanes collect only their own directory. The two scheduled lanes (`ci.yml` `slow-tests`, `-m "slow"`; `scheduled-tests.yml`, `-m "slow or integration or performance"`) collect all of `juniper_data/tests/`. A test file in any other directory therefore runs on no pull request, whatever its marks, and a test that carries none of `unit`, `integration`, `slow` and `performance` runs in no lane at all. `ci.yml`'s `security` job also runs `tests/unit/test_gitleaks_config.py` by path.
 
 ### Test File Inventory
 
@@ -313,7 +315,7 @@ pytest --cov=juniper_data --cov-report=html
 # XML report (for CI/Codecov integration)
 pytest --cov=juniper_data --cov-report=xml:coverage.xml
 
-# JSON report (for check_module_coverage.py)
+# JSON report (the input to CI's per-file gate, juniper-coverage-gap-map)
 pytest --cov=juniper_data --cov-report=json:reports/coverage.json
 
 # All reports at once
@@ -325,15 +327,19 @@ pytest --cov=juniper_data --cov-report=term-missing --cov-report=html --cov-repo
 | Threshold | Value | Enforcement |
 |-----------|-------|-------------|
 | **Aggregate** | 80% | `pyproject.toml` `fail_under`, CI env var `COVERAGE_FAIL_UNDER` |
-| **Per-module** | 85% | `scripts/check_module_coverage.py` |
+| **Per file** | 90% statement coverage | CI: `juniper-coverage-gap-map --enforce` |
+| **Per sub-module** (directory) | 95% pooled statement coverage | CI: `juniper-coverage-gap-map --enforce` |
+| **Per module** | 85% | Not enforced: `scripts/check_module_coverage.py` prints a `WARN` |
 | **Branch coverage** | Enabled | `pyproject.toml` `branch = true` |
+
+CI's gates, and the commands that reproduce the per-file one, are in [Coverage Gates](../REFERENCE.md#coverage-gates).
 
 ### Coverage Script
 
-The `scripts/check_module_coverage.py` script provides fine-grained per-module coverage enforcement:
+`scripts/check_module_coverage.py` is the pre-push `coverage-check` hook. No CI job runs it: CI's per-file gate replaced it.
 
 ```bash
-# Check from existing .coverage file (CI mode)
+# Check from an existing .coverage file
 python scripts/check_module_coverage.py
 
 # Run tests first, then check (pre-push mode)
@@ -342,12 +348,12 @@ python scripts/check_module_coverage.py --run-tests
 
 The script:
 
-1. Runs pytest with coverage (if `--run-tests` is passed)
+1. Runs pytest with coverage (if `--run-tests` is passed), and stops with pytest's status if a test fails
 2. Generates a JSON coverage report
-3. Checks each source module against the 85% threshold
-4. Checks aggregate coverage against 80% (or `COVERAGE_FAIL_UNDER` env var)
-5. Detects test file leakage into the source coverage
-6. Reports pass/fail with detailed per-module breakdown
+3. Lists each source module below 85% as `WARN`, without failing
+4. Fails when aggregate coverage is below 80% (or `COVERAGE_FAIL_UNDER` env var)
+5. Fails when a test file leaks into the source coverage
+6. Reports the aggregate and the modules below 85%
 
 ### Exclusion Patterns
 
@@ -375,7 +381,9 @@ Source files excluded from coverage:
 
 ## Performance Benchmarks
 
-Benchmarks use `pytest-benchmark` and are **disabled by default** to keep test runs fast.
+Benchmarks use `pytest-benchmark` and are **disabled by default** to keep test runs fast. With timing disabled, each benchmark still runs its function once as a plain test.
+
+One CI workflow runs them: `scheduled-tests.yml`, daily at 06:00 UTC and on manual dispatch, selects `slow or integration or performance` on Python 3.12, 3.13 and 3.14, plus an informational 3.15 leg whose failure fails neither its job nor the run. Timing stays disabled there, so each benchmarked function runs once: the run catches a benchmark that breaks, not one that slows down. The workflow has no pull-request trigger, so it gates no pull request, and the pull-request lanes collect only `tests/unit/` and `tests/integration/`. Timed runs are local only:
 
 ```bash
 # Run benchmarks with timing
@@ -407,7 +415,7 @@ Benchmark tests are in:
 
 ### Marker Requirements
 
-Every test function or class **must** have at least one scope marker (`unit`, `integration`, or `performance`). Additional component markers are recommended:
+Every test function or class **must** have at least one scope marker (`unit`, `integration`, or `performance`). The scope marker and the directory decide the CI lane ([Test Categories](#test-categories)): a test with no scope marker runs on no pull request. A module-level `pytestmark = pytest.mark.unit` (or `integration`) marks every class in the module, including one added later. Additional component markers are recommended:
 
 ```python
 import pytest
@@ -507,7 +515,7 @@ pre-commit install --hook-type pre-push
 pre-commit run coverage-check --all-files --hook-stage pre-push
 ```
 
-The coverage check hook runs `python scripts/check_module_coverage.py --run-tests`, which executes the full test suite and enforces both aggregate and per-module thresholds.
+The coverage check hook runs `python scripts/check_module_coverage.py --run-tests`, which executes the full test suite and enforces the aggregate threshold; modules below 85% are only listed. CI's per-file gate (90% per file, 95% per sub-module) does not run in this hook.
 
 Code quality hooks (ruff, mypy, bandit) run on **pre-commit** stage and validate test code as well.
 
@@ -529,7 +537,7 @@ Code quality hooks (ruff, mypy, bandit) run on **pre-commit** stage and validate
 
 **Benchmark noise**: Run benchmarks in isolation (`pytest juniper_data/tests/performance/ --benchmark-enable`) to minimize interference from other tests.
 
-**Coverage below threshold**: Run `python scripts/check_module_coverage.py --run-tests` to see per-module breakdown and identify which modules need more tests.
+**Coverage below threshold**: Run `python scripts/check_module_coverage.py --run-tests` for the aggregate and the modules below 85%. For a CI per-file failure, the leg's log names each file below 90% and each sub-module below 95%; reproduce it with the commands in [Coverage Gates](../REFERENCE.md#coverage-gates).
 
 **Deprecation warnings from dependencies**: These are filtered by default via `filterwarnings` in pyproject.toml for uvicorn, httpx, and pydantic.
 

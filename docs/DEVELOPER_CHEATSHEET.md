@@ -1,6 +1,6 @@
 # Developer Cheatsheet -- juniper-data
 
-**Version**: 0.4.3 | **Date**: 2026-09-05 | **Project**: juniper-data -- Dataset Generation REST Service (FastAPI)
+**Version**: 0.4.9 | **Date**: 2026-11-26 | **Project**: juniper-data -- Dataset Generation REST Service (FastAPI)
 
 ---
 
@@ -30,7 +30,7 @@
 | `ruff format juniper_data`                                                             | Format (replaces black)                                                         |
 | `mypy juniper_data --ignore-missing-imports`                                           | Type check                                                                      |
 | `pre-commit run --all-files`                                                           | Run all pre-commit hooks                                                        |
-| `uv pip compile pyproject.toml --extra api --extra observability --extra mnist --extra equities -o requirements.lock` | Regenerate lockfile                                                             |
+| `uv pip compile pyproject.toml --extra api --extra observability --extra mnist --extra equities --upgrade -o requirements.lock` | Regenerate lockfile (same extras as `lockfile-update.yml`) |
 
 ---
 
@@ -83,8 +83,9 @@ All use `JUNIPER_DATA_` prefix (pydantic-settings in `juniper_data/api/settings.
 | `JUNIPER_DATA_HOST`                           | `127.0.0.1`       | Listen address                                |
 | `JUNIPER_DATA_PORT`                           | `8100`            | Service port                                  |
 | `JUNIPER_DATA_STORAGE_PATH`                   | `./data/datasets` | Artifact storage directory                    |
-| `JUNIPER_DATA_LOG_LEVEL`                      | `INFO`            | DEBUG, INFO, WARNING, ERROR, CRITICAL         |
+| `JUNIPER_DATA_LOG_LEVEL`                      | `INFO`            | TRACE to FATAL, any case (REFERENCE.md § Logging) |
 | `JUNIPER_DATA_LOG_FORMAT`                     | `text`            | `text` or `json` (structured JSON logging)    |
+| `JUNIPER_DATA_LOG_MODE`                       | by context        | `12factor` (stdout) or `custom` (file + console) |
 | `JUNIPER_DATA_API_KEYS`                       | *(none)*          | Comma-separated API keys; unset = open access |
 | `JUNIPER_DATA_RATE_LIMIT_ENABLED`             | `true`            | Enable rate limiting                          |
 | `JUNIPER_DATA_RATE_LIMIT_REQUESTS_PER_MINUTE` | `60`              | Max requests **per window** per client        |
@@ -104,14 +105,14 @@ All use `JUNIPER_DATA_` prefix (pydantic-settings in `juniper_data/api/settings.
 
 ## Rate-limit window
 
-The identity-keyed limiter is a fixed window. `JUNIPER_DATA_RATE_LIMIT_REQUESTS_PER_MINUTE` is the **count per window**, not a true per-minute rate when the window is not 60 s. Set the duration with `JUNIPER_DATA_RATE_LIMIT_WINDOW_SECONDS` (default 60; APD-DATA-033 / #297). Default `JUNIPER_DATA_RATE_LIMIT_ENABLED` is `true`. This knob does not move the failed-auth throttle (10 failures / 60 s, IP-keyed, only on 401). In-memory, per process.
+The identity-keyed limiter is a fixed window. `JUNIPER_DATA_RATE_LIMIT_REQUESTS_PER_MINUTE` is the **count per window**, not a true per-minute rate when the window is not 60 s. Set the duration with `JUNIPER_DATA_RATE_LIMIT_WINDOW_SECONDS` (default 60; APD-DATA-033 / #297). Default `JUNIPER_DATA_RATE_LIMIT_ENABLED` is `true`. This knob does not move the failed-auth throttle (10 failures / 60 s, IP-keyed, only on 401). A non-ASCII `X-API-Key` is a 401 and counts toward that throttle. See [Non-ASCII API Keys](REFERENCE.md#non-ascii-api-keys). In-memory, per process.
 
 ```bash
 export JUNIPER_DATA_RATE_LIMIT_REQUESTS_PER_MINUTE=7
 export JUNIPER_DATA_RATE_LIMIT_WINDOW_SECONDS=300   # 7 requests / 5 minutes
 ```
 
-429 responses carry `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and `Retry-After`.
+429 responses carry `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and `Retry-After`. The reset values are the seconds left in the window, rounded up and never 0: 9.4 s left is `10`, the last fraction of a second is `1`. The failed-auth throttle's 429 carries `Retry-After` alone, rounded the same way.
 
 > See: [REFERENCE.md -- Rate-Limit Window](REFERENCE.md#rate-limit-window)
 
@@ -139,6 +140,12 @@ Default filesystem layout: `{JUNIPER_DATA_STORAGE_PATH}/{dataset_id}.meta.json` 
 
 > See: [REFERENCE.md -- Postgres Model-Derived Schema](REFERENCE.md#postgres-model-derived-schema)
 
+### Hugging Face and Kaggle loads
+
+`HuggingFaceDatasetStore.load_hf_dataset` and `KaggleDatasetStore.load_kaggle_dataset` are library adapters, not REST generators. A load returns the six partition keys only (`X_train` … `y_test`), `generator_version` `3.0.0`, and no `X_full`. Defaults are a `0.8 / 0.1 / 0.1` carve. Bad ratios raise `ValueError` before the download, including a `float32` `0.8 + 0.1 + 0.1` once it is widened. An omitted seed does not shuffle and reuses one id (`params["seed"]` stays `None`). Scaling, when on, is fit on train only, so val and test can leave `[0, 1]`. HF `normalize` defaults to `True` (images are `/ 255`); Kaggle `normalize_features` defaults to `False`. Arrays go to `cache_store` (in-memory if you pass none). Kaggle also needs `~/.kaggle/kaggle.json` or `KAGGLE_USERNAME` and `KAGGLE_KEY`.
+
+> See: [REFERENCE.md -- External Stores](REFERENCE.md#external-stores-decision-11-contract)
+
 ---
 
 ## csv_import truncation edges
@@ -155,7 +162,9 @@ Authorised truncation has three silent failure modes on the #326 path (#372):
 
 ## Generator Registration
 
-Generators: `spiral`, `xor`, `gaussian`, `circles`, `checkerboard`, `csv_import`, `mnist`, `arc_agi`.
+Registered generators (16): `spiral`, `xor`, `gaussian`, `circles`, `moon`, `checkerboard`, `csv_import`, `equities`, `equities_seq`, `multi_sine`, `mackey_glass`, `ar_p`, `irregular_sine`, `delay_product`, `mnist`, `arc_agi`.
+
+Sequence windows (`equities_seq` and the five synthetics) are built one series at a time and split by target time. A concat-then-slide reintroduces both leaks the construction rules out. Contract and the 400 on `W < 3`: [Sequence Windowing](REFERENCE.md#sequence-windowing).
 
 **Add a new generator:**
 
@@ -166,7 +175,7 @@ Generators: `spiral`, `xor`, `gaussian`, `circles`, `checkerboard`, `csv_import`
 5. Output must conform to NPZ contract below
 6. Add tests and schema
 
-> See: `juniper_data/generators/__init__.py` | [AGENTS.md -- Adding New Generators](../AGENTS.md#adding-new-generators)
+> See: `juniper_data/generators/__init__.py` | [REFERENCE.md -- Adding New Generators](REFERENCE.md#adding-new-generators)
 
 ---
 
@@ -204,6 +213,31 @@ EquitiesParams(symbols=["AAPL", "MSFT", "AMZN"], max_symbols=2, allow_truncation
 
 ---
 
+## Equities sequence for juniper-recurrence
+
+The bare `equities_seq` defaults are untrainable by juniper-recurrence (NaN in `X` columns 7, 8 and 14). Send the documented bundle explicitly — the dataset half to juniper-data, the model half to juniper-recurrence:
+
+```text
+POST /v1/datasets              {"generator": "equities_seq", "params": {"symbols": ["AAPL"], "fundamentals_fill": "drop", "normalize_features": false, "regression_target": "log_return"}}
+recurrence /v1/train|crossval  {"readout": "rff", "ridge": 1.0, "rff_features": 256, "rff_gamma": "median"}
+```
+
+The model fields are not juniper-data params; sent to `POST /v1/datasets` they are silently ignored. Under `fundamentals_fill="drop"`, keep `purchase_date` on or before `start_date` (or leave both at their defaults): a later purchase is refused with 400.
+
+> See: [REFERENCE.md -- Equities Sequence: Recurrence-Ready Parameters](REFERENCE.md#equities-sequence-recurrence-ready-parameters)
+
+---
+
+## equities_seq task type
+
+`equities_seq` is `regression` at generator **6.0.0**. `POST /v1/datasets` stores `task_type="regression"` and leaves `n_classes` and `class_distribution` null. The arrays still include a one-hot next-day direction (`y_*`) and a next-day close (`y_reg_*`). Flat `equities` stays `classification` at **5.0.0** (`n_classes` 2).
+
+The dataset id is `equities_seq-6.0.0-<hash>` over generator, version, and params. A cache hit returns the stored meta. An `equities_seq-5.0.0-…` artifact keeps classification meta and is a different id. `GET /v1/generators` lists `version` and has no `task_type` field.
+
+> See: [REFERENCE.md -- equities_seq Declared Regression](REFERENCE.md#equities_seq-declared-regression)
+
+---
+
 ## Testing
 
 | Marker                                      | Scope                             |
@@ -214,7 +248,7 @@ EquitiesParams(symbols=["AAPL", "MSFT", "AMZN"], max_symbols=2, allow_truncation
 | `slow`                                      | Tests > 1 second                  |
 | `spiral` / `api` / `generators` / `storage` | Component-specific                |
 
-Coverage thresholds: **80% aggregate** (default; set in `pyproject.toml` `[tool.coverage.report] fail_under` and CI `COVERAGE_FAIL_UNDER`) + **85% per-module** (pre-push hook, `scripts/check_module_coverage.py`).
+Coverage thresholds: **80% aggregate** (default; set in `pyproject.toml` `[tool.coverage.report] fail_under` and CI `COVERAGE_FAIL_UNDER`) + **90% statement coverage per file and 95% pooled per sub-module** (CI only, `juniper-coverage-gap-map --enforce`; see [Coverage Gates](REFERENCE.md#coverage-gates)). The pre-push hook, `scripts/check_module_coverage.py`, enforces the aggregate and only warns below 85% per module.
 
 > See: [REFERENCE.md -- Test Reference](REFERENCE.md#test-reference)
 
@@ -250,7 +284,9 @@ juniper-data uses **ruff** (NOT black/isort/flake8). Config in `pyproject.toml`:
 
 Metrics use `juniper_data_` namespace. Pattern: `juniper_data_<subsystem>_<name>_<unit>`. Add custom metrics in `juniper_data/api/observability.py` using `prometheus_client` (Counter, Gauge, Histogram).
 
-> See: `juniper_data/api/observability.py` | [Observability Guide](../../juniper-deploy/docs/OBSERVABILITY_GUIDE.md)
+`create_app` passes `telemetry={tracing, metrics, logs, operation_spans, auto_configure: False}` ([#454](https://github.com/pcalnon/juniper-data/pull/454), FastAPI 0.142.2). Leave that dict in place. `OTEL_EXPORTER_OTLP_*` does not export and does not log `FastAPI automatic telemetry configuration failed`. Prometheus (`JUNIPER_DATA_METRICS_ENABLED`) and Sentry (`JUNIPER_DATA_SENTRY_DSN`) are the observability path. FastAPI 0.141 and earlier have no native telemetry; there the keyword is ignored (FastAPI keeps unknown keywords in `app.extra`).
+
+> See: `juniper_data/api/observability.py` | [FastAPI Native Telemetry](REFERENCE.md#fastapi-native-telemetry) | [Observability Guide](../../juniper-deploy/docs/OBSERVABILITY_GUIDE.md)
 
 ---
 
@@ -274,10 +310,10 @@ Metrics use `juniper_data_` namespace. Pattern: `juniper_data_<subsystem>_<name>
 | YAML/TOML validation | pre-commit   | `pre-commit-hooks` (check-yaml, check-toml, end-of-file-fixer, etc.) |
 | YAML lint            | pre-commit   | `yamllint`                                                           |
 | Shell lint           | pre-commit   | `shellcheck`                                                         |
-| Coverage gate        | **pre-push** | 80% aggregate (env `COVERAGE_FAIL_UNDER`), 85% per-module             |
+| Coverage gate        | **pre-push** | 80% aggregate (env `COVERAGE_FAIL_UNDER`); modules below 85% only warn |
 | SOPS guard           | pre-commit   | Block unencrypted `.env` files                                       |
 
-GitHub Actions: `ci.yml`, `publish.yml`, `security-scan.yml`, `codeql.yml`, `lockfile-update.yml`.
+GitHub Actions: `ci.yml`, `publish.yml`, `notify-consumers.yml`, `publish-image.yml`, `security-scan.yml`, `scheduled-tests.yml`, `codeql.yml`, `lockfile-update.yml`, `sequence-safety.yml`, `main-verify.yml`, `pr-base-branch-guard.yml`, `pr-budget-alarm.yml`, `agents-md-touch-up.yml`, `claude.yml`. `sequence-safety.yml` is a required check outside the Quality Gate; see [Sequence Safety (required check)](REFERENCE.md#sequence-safety-required-check). `main-verify.yml` runs after a merge to `main`, so it cannot block one. After PyPI succeeds, `notify-consumers.yml` dispatches `juniper-data-published` and waits for a consumer run. A dispatch `204` is not delivery. See [Consumer release notification](REFERENCE.md#consumer-release-notification). `publish-image.yml` is not a required check. Its serve-and-version gate is [Image serve-and-version gate](REFERENCE.md#image-serve-and-version-gate).
 
 ```bash
 pre-commit install                       # install hooks (one-time)
@@ -291,19 +327,38 @@ pre-commit install --hook-type pre-push  # coverage gate (one-time)
 | Symptom                 | Cause              | Fix                                                      |
 |-------------------------|--------------------|----------------------------------------------------------|
 | `ruff` not found        | Dev extras missing | `pip install -e ".[dev]"`                                |
-| 401 Unauthorized        | API keys set       | Pass `X-API-Key` header or unset `JUNIPER_DATA_API_KEYS` |
-| 429 Too Many Requests   | Rate limiter (or failed-auth throttle) | Wait `Retry-After`; or raise `JUNIPER_DATA_RATE_LIMIT_WINDOW_SECONDS` / count; or `JUNIPER_DATA_RATE_LIMIT_ENABLED=false`. The failed-auth 429 is a different budget (10/60 s on 401s). See [Rate-Limit Window](REFERENCE.md#rate-limit-window). |
+| 401 Unauthorized        | API keys set       | Pass `X-API-Key` header or unset `JUNIPER_DATA_API_KEYS`. A non-ASCII value is the same 401 (`Invalid API key.`), and ten of them from one IP in 60 s become 429. See [Non-ASCII API Keys](REFERENCE.md#non-ascii-api-keys). |
+| 429 Too Many Requests   | Rate limiter (or failed-auth throttle) | Wait `Retry-After`; or raise `JUNIPER_DATA_RATE_LIMIT_WINDOW_SECONDS` / count; or `JUNIPER_DATA_RATE_LIMIT_ENABLED=false`. The failed-auth 429 is a different budget (10/60 s on 401s), and its `Retry-After` is at least 1, even with a fraction of a second left. After that window, the next 401 starts the count at 1. See [Rate-Limit Window](REFERENCE.md#rate-limit-window) and [Failed-Auth Throttle Retention](REFERENCE.md#failed-auth-throttle-retention). |
+| An IP the failed-auth throttle blocked stops getting 429 inside its 60 s window | The 10,000-row table dropped that IP (oldest `window_start` first), or the process restarted. Each replica has its own table | No `JUNIPER_DATA_*` setting moves this budget. See [Failed-Auth Throttle Retention](REFERENCE.md#failed-auth-throttle-retention). |
 | Storage path error      | Dir missing        | Set `JUNIPER_DATA_STORAGE_PATH` to writable path         |
 | Artifact RSS scales with NPZ size | Store inherits base `open_artifact_stream` | Use LocalFS (default API store), or override like LocalFS; do not wrap LocalFS in Cached |
 | Artifact 200 with empty body | Existence check moved inside the generator | Return `None` from `open_artifact_stream` before yielding |
 | `ImportError: redis`    | Optional backend   | `pip install redis`                                      |
-| Coverage pre-push fails | Below threshold    | Add tests; see `scripts/check_module_coverage.py`        |
+| Coverage pre-push fails | A failing test, aggregate below 80%, or a measured test file | Fix the test, or add tests; see `scripts/check_module_coverage.py` |
+| Pre-push passes while a module is under 85% | The 85% line only warns. A pass that warned prints `PASS: aggregate >= 80.0%; K of N modules below 85.0% (warned above, not enforced)`; `PASS: All` is printed only when no module warned | Expected: the 85% line does not fail the push. CI's 90%/95% gate still can. See [Coverage Gates](REFERENCE.md#coverage-gates) |
+| CI per-file coverage gate fails | A file below 90% statement coverage, or a sub-module below 95% pooled | Add tests for the files the log names; see [Coverage Gates](REFERENCE.md#coverage-gates) |
 | `ImportError: cannot import name 'VERSION'` collecting a generator test in isolation | `api/__init__.py` eagerly imported `create_app` | Keep `create_app` lazy. Do not pre-import routes. See [API Package Import Graph](REFERENCE.md#api-package-import-graph) |
 | `csv_import` 422 naming MB + `allow_truncation` | Source over the byte cap | Pass `"allow_truncation": true`, or set `JUNIPER_DATA_CSV_IMPORT_ALLOW_TRUNCATION=true`. A huge request `max_bytes` cannot raise the deployment ceiling. `meta.truncation is None` means complete. See [CSV Import Byte Cap](REFERENCE.md#csv-import-byte-cap). |
 | Path traversal / file not found on `csv_import` | `file_path` outside `JUNIPER_DATA_IMPORT_DIR` | Put the file under the import dir and pass a relative path. This is not the 10 MB HTTP body limit. |
 | Equities `422` / `InputTooLargeError` | Default universe is 503 names; cap is 14 | Pass `symbols` ≤ cap, or set `allow_truncation=true` / `JUNIPER_DATA_EQUITIES_ALLOW_TRUNCATION` |
 | Equities generate hangs / times out | Uncached fan-out still costs ~2.1 s/symbol | Keep `use_cache=True`; do not raise the cap without re-measuring |
-| Equities `total_shares` all zeros | SEC returned no facts; default `fundamentals_fill="zero"` | Check CIK / logs; try `fundamentals_fill="nan"`; do not read 0 as "no shares" |
+| Equities `total_shares` all zeros | SEC returned no facts under `fundamentals_fill="zero"` (the default is `"nan"` since 2026-09-05) | Check CIK / logs; try `fundamentals_fill="nan"`; do not read 0 as "no shares" |
+| juniper-recurrence refuses an `equities_seq` artifact: `X_train has non-finite values` | Bare defaults: `fundamentals_fill="nan"` leaves NaN in `X` columns 7, 8 and 14 | Send the [recurrence-ready bundle](REFERENCE.md#equities-sequence-recurrence-ready-parameters) |
+| Equities `400` naming `purchase_date`, `start_date` and `fundamentals_fill='drop'` | A purchase after the start under `drop` (W1.8): the rows before it have no cost basis | Set `purchase_date` on or before `start_date`, or use `fundamentals_fill="nan"` to keep those rows |
+| `python-minor` PR: lockfile pins differ from `conf/requirements_ci.txt` | `lockfile-update.yml` runs `uv pip compile --upgrade` on every `dependabot/pip/**` push, even when `pyproject.toml` is untouched | Review `[dependabot skip] Update requirements.lock` as the Docker resolution. No such commit: either the upgraded compile reproduced the committed lockfile, or the Update Lockfile run logged a notice that the Dependabot secret store has no `CROSS_REPO_DISPATCH_TOKEN`. See [Dependency Update Workflow](../notes/DEPENDENCY_UPDATE_WORKFLOW.md) |
+| No OTEL spans or metrics from the API | `create_app` sets FastAPI `telemetry` signals and `auto_configure` false ([#454](https://github.com/pcalnon/juniper-data/pull/454)) | Expected. Use Prometheus and Sentry. Leave the dict in place. See [FastAPI Native Telemetry](REFERENCE.md#fastapi-native-telemetry) |
+| `FastAPI automatic telemetry configuration failed` at startup | `telemetry` was omitted on FastAPI 0.142+ and an `OTEL_EXPORTER_OTLP_*` endpoint is set without `opentelemetry-sdk` | Restore the five-flag opt-out. Startup still continues on that warning |
+| Image publish: import is green, serve step fails | Metadata, `juniper_data.__version__`, and `/v1/health` `version` disagree, or the release tag (minus `v`) disagrees with `pyproject.toml` | The digest may already be in GHCR; the merge job writes no tag. See [Image serve-and-version gate](REFERENCE.md#image-serve-and-version-gate) |
+| Image publish: `manifest list references` disagrees with `verified build digests` | The published list does not name exactly the linux images the build jobs verified. The merge job already resolves each pushed digest (an OCI index: the image plus a provenance attestation) to its one linux image before it compares | Look for a listed image no build job pushed, or a missing one. Do not compare pushed digests with the list directly: that fails every publish. See [Publish manifest gates](REFERENCE.md#publish-manifest-gates) |
+| Image publish: `produced no X.Y.Z image tag` | A release applied `:latest` and the semver rules matched nothing | The tag has to be `vX.Y.Z` and match `pyproject.toml`. `:latest` alone does not pass |
+| TestPyPI verify would accept the wrong `juniper-data` | A second index (`--extra-index-url` or a production PyPI fallback) with `--no-deps` only widens which copy pip accepts | Keep `--index-url https://test.pypi.org/simple/` and `juniper-data==<version>`. The step prints metadata and finds the package with `find_spec`; it does not compare that version with the tag. See [TestPyPI install check](REFERENCE.md#testpypi-install-check) |
+| Publish run red, package already on PyPI | `notify-consumers` saw a dispatch `204` but no `juniper-data-published` run (or could not list runs) | Fix the listener (`repository_dispatch`, no `run-name:`) or the PAT, then `workflow_dispatch` the same `X.Y.Z`. Do not cut another release. See [Consumer release notification](REFERENCE.md#consumer-release-notification). |
+| A release did not reach PyPI (its PyPI job failed, or its approval waited past 30 days) | `Publish to PyPI` never succeeded for the version | In this order: `gh workflow run publish.yml --repo pcalnon/juniper-data --ref v<version> -f republish_from_testpypi=true` (copies TestPyPI's files, builds nothing, and refuses unless the tag's newest release run passed both TestPyPI jobs; a tag cut before juniper-data#543, 2026-11-16, has no republish dispatch); if that fails, within 30 days of the release run, **Re-run failed jobs** on it (never "Re-run all jobs"); otherwise cut a new patch version. A TestPyPI job that failed on index lag: **Re-run failed jobs**; an install check that fails for real: a new patch version. A republish does not notify consumers: then `gh workflow run notify-consumers.yml --repo pcalnon/juniper-data --ref v<version> -f version=<version>`. See [Recovering a release that did not reach PyPI](ci_cd/CICD_MANUAL.md#recovering-a-release-that-did-not-reach-pypi) |
+| A publish sha256 check fails | An index lists a file this run did not build, or one with another sha256; or the downloaded `dist/` is not what the build recorded | A TestPyPI check (before the PyPI upload) or the dist check failed: nothing reached PyPI, so do not publish that version from that run. `Verify PyPI serves exactly these files` runs after the PyPI upload, so the files are already on PyPI: compare PyPI's JSON with the run's `SHA256SUMS`, and if they differ, cut a new patch version. A JSON check that gives up after 20 attempts is index lag: **Re-run failed jobs** on the run whose check gave up (the release run, or the republish's dispatch run), within 30 days of that run. See [One artifact, checked against TestPyPI](ci_cd/CICD_MANUAL.md#one-artifact-checked-against-testpypi) |
+| `ValueError: Object arrays cannot be loaded when allow_pickle=False` on an arc_agi download | Stored `arc_agi-3.0.0-*`: `task_ids` was `dtype=object` and `np.savez` pickled it | Generate again. The id is now `arc_agi-4.0.0-*`, `task_ids` is `<U`, and `n_classes` is null (`task_type="structured"`). Delete the old id when nothing names it. See [ARC-AGI Artifacts](REFERENCE.md#arc-agi-artifacts). |
+| `equities_seq` meta has `task_type: regression` and `n_classes: null` | Generator 6.0.0 declares regression; `y_*` is still the one-hot direction | Expected. Flat `equities` stays classification at 5.0.0. A cached `equities_seq-5.0.0-…` id still has class meta. See [equities_seq Declared Regression](REFERENCE.md#equities_seq-declared-regression) |
+| HF or Kaggle load has no `X_full`, or two ratio choices share one id | Before #422 (issue #411) the id was `hf-<name>-<rows>` and the arrays included `*_full` | Read the six partition keys. The id now hashes version `3.0.0` and the parameters. See [External Stores](REFERENCE.md#external-stores-decision-11-contract) |
+| `ValueError` on `train_ratio` / `val_ratio` / `test_ratio` before any download | Sum above 1, `train_ratio` of 0, a ratio outside `[0, 1]`, or widened `float32` `0.8 / 0.1 / 0.1` | Pass Python floats that sum to at most 1, with `train_ratio` > 0 |
 
 ---
 

@@ -49,7 +49,8 @@ def _ohlcv(start: str = "2008-01-01", periods: int = 400, seed: int = 0):
     low = close - np.abs(rng.normal(0.5, 0.2, periods))
     open_ = close + rng.normal(0.0, 0.2, periods)
     volume = rng.integers(1_000_000, 5_000_000, periods).astype(float)
-    return pd.DataFrame({"Open": open_, "High": high, "Low": low, "Close": close, "Adj Close": close, "Volume": volume}, index=index)
+    # W5.7 (F-P8): yfinance adds both action columns, zero-filled, under ``actions=True``; a response without them is the anomaly the generator now annotates.
+    return pd.DataFrame({"Open": open_, "High": high, "Low": low, "Close": close, "Adj Close": close, "Volume": volume, "Dividends": 0.0, "Stock Splits": 0.0}, index=index)
 
 
 def _shares(start: str = "2007-12-31"):
@@ -237,14 +238,18 @@ class TestEquitiesSeqGeneratorBranches:
                 raise RuntimeError("download exploded")
             return good.copy()
 
+        # W5.7 (F-P5): a lost REQUESTED symbol is refused under the shut gate, so these skip
+        # branches are reached with the gate open -- and the loss is recorded.
         with patch.object(eq_gen.yf, "download", side_effect=fake_download), patch.object(eq_gen.EquitiesGenerator, "_fetch_shares", staticmethod(lambda *_a: _shares())):
-            arrays = EquitiesSeqGenerator.generate(EquitiesSeqParams(symbols=["AAPL", "MSFT"], start_date="2008-01-01", end_date="2011-01-01", use_cache=False, lookback=5, fundamentals_fill="zero"))
+            arrays = EquitiesSeqGenerator.generate(EquitiesSeqParams(symbols=["AAPL", "MSFT"], start_date="2008-01-01", end_date="2011-01-01", use_cache=False, lookback=5, fundamentals_fill="zero", allow_truncation=True))
         assert arrays["ticker_vocab"].tolist() == ["AAPL"]
+        assert arrays[esq_gen.DATA_QUALITY_META_KEY]["dropped_symbols"] == {"MSFT": "conditioning failed: download exploded"}
 
     def test_generate_handles_ticker_with_no_data(self) -> None:
         # MSFT is absent from the ohlcv map -> empty frame -> the "no data" else branch.
-        arrays = _generate(["AAPL", "MSFT"], {"AAPL": _ohlcv(seed=21)}, _shares(), lookback=5)
+        arrays = _generate(["AAPL", "MSFT"], {"AAPL": _ohlcv(seed=21)}, _shares(), lookback=5, allow_truncation=True)
         assert arrays["ticker_vocab"].tolist() == ["AAPL"]
+        assert arrays[esq_gen.DATA_QUALITY_META_KEY]["dropped_symbols"] == {"MSFT": "no usable price data in range"}
 
     def test_generate_raises_when_no_symbol_has_data(self) -> None:
         with pytest.raises(ValueError, match="No data"):
@@ -257,9 +262,12 @@ class TestEquitiesSeqGeneratorBranches:
     def test_generate_skips_ticker_shorter_than_lookback(self) -> None:
         # MSFT conditions to ~7 rows (<= lookback + 1 = 21) so no window is built for it,
         # while AAPL (400 rows) produces windows -> the per-ticker skip branch fires.
-        arrays = _generate(["AAPL", "MSFT"], {"AAPL": _ohlcv(seed=24, periods=400), "MSFT": _ohlcv(seed=25, periods=8)}, _shares(), lookback=20)
+        # The gate is open: a requested ticker that cannot contribute a window is lost (W5.7).
+        arrays = _generate(["AAPL", "MSFT"], {"AAPL": _ohlcv(seed=24, periods=400), "MSFT": _ohlcv(seed=25, periods=8)}, _shares(), lookback=20, allow_truncation=True)
         assert "AAPL" in arrays["ticker_vocab"].tolist()
         assert whole(arrays, "X").shape[0] > 0
+        assert list(arrays[esq_gen.DATA_QUALITY_META_KEY]["dropped_symbols"]) == ["MSFT"]
+        assert "lookback+1=21" in arrays[esq_gen.DATA_QUALITY_META_KEY]["dropped_symbols"]["MSFT"]
 
     def test_generate_raises_when_all_tickers_too_short(self) -> None:
         with pytest.raises(ValueError, match="lookback"):
@@ -276,3 +284,37 @@ class TestEquitiesSeqGeneratorBranches:
         arrays = _generate(["AAPL", "MSFT"], {"AAPL": _ohlcv(seed=22), "MSFT": _ohlcv(seed=23)}, _shares(), lookback=5, normalize_features=True)
         train = arrays["X_train"]
         assert np.nanmin(train) >= -1e-6 and np.nanmax(train) <= 1.0 + 1e-6, "the fitted partition's windows must be bounded"
+
+
+class TestRecurrenceReadyBundle:
+    """W1.1(a): the documented recurrence-ready request, pinned against the generator it documents.
+
+    The bundle is written up in this generator's module docstring and in ``docs/REFERENCE.md``
+    (Equities Sequence: Recurrence-Ready Parameters). These tests hold the dataset half to the
+    two claims the write-up makes: the bundle is finite, and the bare defaults are not -- in
+    exactly the columns it names. The model half belongs to juniper-recurrence and is not
+    exercised here.
+    """
+
+    def test_the_bundle_is_finite_in_every_split(self) -> None:
+        arrays = _generate(["AAPL", "MSFT"], {"AAPL": _ohlcv(seed=41), "MSFT": _ohlcv(seed=42)}, _shares(), fundamentals_fill="drop", normalize_features=False, regression_target="log_return")
+        for split in ("train", "val", "test"):
+            assert arrays[f"X_{split}"].shape[0] > 0, f"the bundle emitted no {split} windows"
+            for key in ("X", "y", "y_reg", "dt", "target_dt"):
+                assert np.isfinite(arrays[f"{key}_{split}"]).all(), f"{key}_{split} carries non-finite values under the bundle"
+
+    def test_the_bare_defaults_leave_nan_in_exactly_columns_7_8_and_14(self) -> None:
+        arrays = _generate(["AAPL"], {"AAPL": _ohlcv(seed=43)}, _shares())
+        non_finite_columns = sorted({int(column) for column in np.nonzero(~np.isfinite(whole(arrays, "X")))[2]})
+        assert non_finite_columns == [7, 8, 14], "the documented reason the bare defaults are untrainable no longer holds"
+        assert [EQUITIES_FEATURE_COLUMNS[index] for index in non_finite_columns] == ["total_shares", "market_cap", "days_since_report"]
+
+    def test_stating_normalize_features_false_does_not_move_the_dataset_id(self) -> None:
+        """``false`` is also the default. The bundle states it so the request says what it relies
+        on, and that must not cost a cache miss: the id hashes ``model_dump()``, which fills defaults."""
+        from juniper_data.core.dataset_id import generate_dataset_id
+
+        omitted = EquitiesSeqParams(symbols=["AAPL"], fundamentals_fill="drop", regression_target="log_return")
+        stated = EquitiesSeqParams(symbols=["AAPL"], fundamentals_fill="drop", normalize_features=False, regression_target="log_return")
+        ids = {generate_dataset_id(generator="equities_seq", version=esq_gen.VERSION, params=params.model_dump()) for params in (omitted, stated)}
+        assert len(ids) == 1

@@ -4,7 +4,7 @@
 from functools import lru_cache
 from typing import Any, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from juniper_data.api.constants import DEFAULT_RATE_LIMIT_WINDOW_SECONDS
@@ -47,7 +47,9 @@ _JUNIPER_DATA_API_LOGLEVEL_WARNING: str = "WARNING"
 _JUNIPER_DATA_API_LOGLEVEL_ERROR: str = "ERROR"
 _JUNIPER_DATA_API_LOGLEVEL_CRITICAL: str = "CRITICAL"
 _JUNIPER_DATA_API_LOGLEVEL_FATAL: str = "FATAL"
-_JUNIPER_DATA_API_LOGLEVEL_DEFAULT: str = _JUNIPER_DATA_API_LOGLEVEL_INFO
+# Unset by default: juniper-logging then resolves the level from JUNIPER_DATA_LOG_LEVEL, JUNIPER_LOG_LEVEL and its
+# own default, INFO. A default named here would reach configure_logging as an explicit setting and outrank both.
+_JUNIPER_DATA_API_LOGLEVEL_DEFAULT: str | None = None
 
 _JUNIPER_DATA_API_RATELIMIT_DISABLED: bool = False
 _JUNIPER_DATA_API_RATELIMIT_ENABLED: bool = True
@@ -81,7 +83,8 @@ _JUNIPER_DATA_API_REQUIRE_AUTH_DISABLED: bool = False
 _JUNIPER_DATA_API_REQUIRE_AUTH_DEFAULT: bool = _JUNIPER_DATA_API_REQUIRE_AUTH_DISABLED
 
 _JUNIPER_DATA_API_LOG_FORMAT_TEXT: str = "text"
-_JUNIPER_DATA_API_LOG_FORMAT_DEFAULT: str = _JUNIPER_DATA_API_LOG_FORMAT_TEXT
+# Unset by default, as the level is: juniper-logging resolves JUNIPER_DATA_LOG_FORMAT, JUNIPER_LOG_FORMAT, then text.
+_JUNIPER_DATA_API_LOG_FORMAT_DEFAULT: str | None = None
 
 _JUNIPER_DATA_API_SENTRY_DSN_NONE: str | None = None
 _JUNIPER_DATA_API_SENTRY_DSN_DEFAULT: str | None = _JUNIPER_DATA_API_SENTRY_DSN_NONE
@@ -147,7 +150,7 @@ class Settings(BaseSettings):
     # Note: When setting JUNIPER_DATA_HOST to 0.0.0.0, use firewall/security groups or reverse proxies to control access.
     host: str = _JUNIPER_DATA_API_HOST_DEFAULT
     port: int = _JUNIPER_DATA_API_PORT_DEFAULT
-    log_level: str = _JUNIPER_DATA_API_LOGLEVEL_DEFAULT
+    log_level: str | None = _JUNIPER_DATA_API_LOGLEVEL_DEFAULT
     cors_origins: list[str] = _JUNIPER_DATA_API_CORS_ORIGINS_DEFAULT
 
     # api_keys: list[str] | None = _JUNIPER_DATA_API_KEYS_LIST_DEFAULT
@@ -204,7 +207,7 @@ class Settings(BaseSettings):
     #
     # Because Settings is a pydantic-settings BaseSettings with env_prefix
     # "JUNIPER_DATA_" and an env_file, declaring the fields here gives the
-    # owner's three required opt-in surfaces at once: request parameter,
+    # Overtoad's three required opt-in surfaces at once: request parameter,
     # JUNIPER_DATA_CSV_IMPORT_ALLOW_TRUNCATION environment variable, and the
     # matching .env / config-file entry.
     # ``gt=0`` is load-bearing, not decoration. Python's ``read(n)`` treats a
@@ -232,7 +235,7 @@ class Settings(BaseSettings):
     rate_limit_requests_per_minute: int = _JUNIPER_DATA_API_RATELIMIT_DEFAULT
     rate_limit_window_seconds: int = _JUNIPER_DATA_API_RATELIMIT_WINDOW_DEFAULT
 
-    log_format: str = _JUNIPER_DATA_API_LOG_FORMAT_DEFAULT
+    log_format: str | None = _JUNIPER_DATA_API_LOG_FORMAT_DEFAULT
     sentry_dsn: str | None = _JUNIPER_DATA_API_SENTRY_DSN_DEFAULT
     sentry_send_pii: bool = _JUNIPER_DATA_API_SENTRY_SEND_PII_DEFAULT
     sentry_traces_sample_rate: float = _JUNIPER_DATA_API_SENTRY_TRACES_SAMPLE_RATE_DEFAULT
@@ -245,6 +248,25 @@ class Settings(BaseSettings):
     # Docker container appearing as ``::ffff:172.18.0.5`` matches an IPv4
     # ``172.18.0.0/16`` allowlist entry.
     metrics_trusted_ips: list[str] = _JUNIPER_DATA_API_METRICS_TRUSTED_IPS_DEFAULT
+
+    @field_validator("log_level", "log_format")
+    @classmethod
+    def _validate_logging_setting(cls, v: str | None, info: ValidationInfo) -> str | None:
+        """Fail at startup on a level or format juniper-logging does not know.
+
+        An empty value means unset (a compose file passing ``${UNSET_VAR}``), so
+        the next layer decides. The level is any name in juniper-logging's table,
+        in any case; the format is ``text`` or ``json``.
+        """
+        if v is None or not v.strip():
+            return None
+        if info.field_name == "log_level":
+            from juniper_logging import level_number
+
+            level_number(v)
+        elif v.strip().lower() not in ("text", "json"):
+            raise ValueError(f"{v!r} is not one of text, json")
+        return v
 
     @field_validator("metrics_trusted_ips")
     @classmethod

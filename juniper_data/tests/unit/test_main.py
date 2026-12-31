@@ -1,10 +1,12 @@
 """Unit tests for __main__.py entry point."""
 
+import logging
 import os
 import sys
 from unittest.mock import patch
 
 import pytest
+from juniper_logging import LEVELS
 
 from juniper_data.api.settings import (
     _JUNIPER_DATA_API_HOST_DEFAULT,
@@ -60,11 +62,50 @@ class TestMain:
                 assert call_kwargs[1]["port"] == 9000
 
     def test_main_parses_log_level_argument(self) -> None:
-        """Test main correctly parses --log-level argument."""
-        with patch("uvicorn.run") as mock_run:
+        """--log-level reaches uvicorn as the level's number, and the app as JUNIPER_DATA_LOG_LEVEL."""
+        with patch("uvicorn.run") as mock_run, patch.dict(os.environ, self._env_without_log_settings(), clear=True):
             with patch.object(sys, "argv", ["juniper_data", "--log-level", "DEBUG"]):
                 call_kwargs = self._get_call_args_from_mocked_main_run(mock_run)
-                assert call_kwargs[1]["log_level"] == "debug"
+                assert call_kwargs[1]["log_level"] == logging.DEBUG
+                assert os.environ["JUNIPER_DATA_LOG_LEVEL"] == "DEBUG"
+
+    @pytest.mark.parametrize("name", list(LEVELS))
+    def test_log_level_takes_the_whole_table_in_any_case(self, name: str) -> None:
+        """Every name in juniper-logging's table is a --log-level, in any case (LR-10); uvicorn knows only six of them."""
+        with patch("uvicorn.run") as mock_run, patch.dict(os.environ, self._env_without_log_settings(), clear=True):
+            with patch.object(sys, "argv", ["juniper_data", "--log-level", name.lower()]):
+                call_kwargs = self._get_call_args_from_mocked_main_run(mock_run)
+                assert call_kwargs[1]["log_level"] == LEVELS[name]
+                assert os.environ["JUNIPER_DATA_LOG_LEVEL"] == name
+
+    def test_unknown_log_level_is_a_usage_error(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """A name outside the table exits 2 and says which names exist; it is never read as INFO."""
+        with patch("uvicorn.run") as mock_run, patch.dict(os.environ, self._env_without_log_settings(), clear=True):
+            with patch.object(sys, "argv", ["juniper_data", "--log-level", "WARN"]):
+                from juniper_data.__main__ import main
+
+                with pytest.raises(SystemExit) as raised:
+                    main()
+        assert raised.value.code == 2
+        assert "STATUS" in capsys.readouterr().err
+        mock_run.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("variables", "expected"),
+        [
+            ({}, LEVELS["INFO"]),
+            ({"JUNIPER_LOG_LEVEL": "ERROR"}, LEVELS["ERROR"]),
+            ({"JUNIPER_LOG_LEVEL": "ERROR", "JUNIPER_DATA_LOG_LEVEL": "STATUS"}, LEVELS["STATUS"]),
+            ({"JUNIPER_LOG_LEVEL": "VERBOSE", "JUNIPER_DATA_LOG_LEVEL": ""}, LEVELS["VERBOSE"]),
+        ],
+        ids=["default", "project-variable", "application-over-project", "empty-application-variable-is-unset"],
+    )
+    def test_uvicorn_gets_the_level_the_environment_resolves(self, variables: dict[str, str], expected: int) -> None:
+        """Without the flag, uvicorn's loggers follow the same variables the app's logging reads."""
+        with patch("uvicorn.run") as mock_run, patch.dict(os.environ, {**self._env_without_log_settings(), **variables}, clear=True):
+            with patch.object(sys, "argv", ["juniper_data"]):
+                call_kwargs = self._get_call_args_from_mocked_main_run(mock_run)
+                assert call_kwargs[1]["log_level"] == expected
 
     def test_main_parses_reload_argument(self) -> None:
         """Test main correctly parses --reload argument."""
@@ -116,6 +157,10 @@ class TestMain:
         with patch("uvicorn.run") as mock_run:
             with patch.object(sys, "argv", ["juniper_data", "--host", "localhost"]):
                 self._validate_mocked_host_name_and_port_args(mock_run, "localhost")
+
+    @staticmethod
+    def _env_without_log_settings() -> dict[str, str]:
+        return {k: v for k, v in os.environ.items() if not k.startswith(("JUNIPER_DATA_LOG_", "JUNIPER_LOG_"))}
 
     def _validate_mocked_host_name_and_port_args(self, mock_run, arg1):
         call_kwargs = self._get_call_args_from_mocked_main_run(mock_run)

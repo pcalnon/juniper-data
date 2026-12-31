@@ -14,6 +14,12 @@ from juniper_data.api.routes import datasets
 from juniper_data.api.settings import Settings
 from juniper_data.storage.memory import InMemoryDatasetStore
 
+# CI's unit lane runs ``pytest -m "unit and not slow" juniper_data/tests/unit`` with ``--strict-markers``
+# and no auto-marking conftest, so an UNMARKED class here is silently DESELECTED -- collected, green
+# locally, and never run in CI. ``TestErrorSurfaceContract`` (9 tests) was. The mark is on the
+# module, not on each class, so a class added later cannot repeat it.
+pytestmark = pytest.mark.unit
+
 
 @pytest.fixture
 def test_settings() -> Settings:
@@ -33,7 +39,6 @@ def memory_store() -> InMemoryDatasetStore:
     return InMemoryDatasetStore()
 
 
-@pytest.mark.unit
 class TestCreateApp:
     """Tests for the create_app factory function."""
 
@@ -51,6 +56,35 @@ class TestCreateApp:
         """Test app has correct version."""
         app = create_app(settings=test_settings)
         assert app.version == __version__
+
+    def test_create_app_disables_fastapi_native_telemetry(self, test_settings: Settings) -> None:
+        """FastAPI telemetry must not overlap the service's configured observability."""
+        # FastAPI added native telemetry (and ``app._telemetry``) in 0.142; ``pyproject.toml`` still
+        # admits older releases, where the keyword lands in ``app.extra`` and there is nothing to pin.
+        pytest.importorskip("fastapi.telemetry", reason="FastAPI < 0.142 has no native telemetry to opt out of")
+        app = create_app(settings=test_settings)
+        assert app._telemetry["tracing"] is False
+        assert app._telemetry["metrics"] is False
+        assert app._telemetry["logs"] is False
+        assert app._telemetry["operation_spans"] is False
+        assert app._telemetry["auto_configure"] is False
+
+    def test_create_app_passes_the_telemetry_opt_out_on_every_fastapi(self, test_settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The opt-out reaches FastAPI on every version ``pyproject.toml`` admits, so this test never skips.
+
+        The test above reads ``app._telemetry`` and skips below FastAPI 0.142, where ``telemetry=`` is not a
+        parameter and FastAPI keeps it, as given, in ``app.extra``. This one reads whichever the installed FastAPI
+        has. From 0.143 an omitted ``auto_configure`` takes its default from ``FASTAPI_OTEL_AUTO_CONFIGURE`` when the
+        app is built, so the variable is set to ``true`` first: an ``auto_configure`` dropped from the factory's
+        ``telemetry=`` then reads ``True``, as the other four switches do by default.
+        """
+        monkeypatch.setenv("FASTAPI_OTEL_AUTO_CONFIGURE", "true")
+        app = create_app(settings=test_settings)
+        config = getattr(app, "_telemetry", None)
+        if config is None:
+            config = app.extra.get("telemetry", {})
+        for switch in ("tracing", "metrics", "logs", "operation_spans", "auto_configure"):
+            assert config.get(switch) is False, switch
 
     def test_create_app_stores_settings(self, test_settings: Settings) -> None:
         """Test settings are stored in app state."""
@@ -107,7 +141,6 @@ def cors_auth_settings() -> Settings:
     )
 
 
-@pytest.mark.unit
 class TestCorsPreflight:
     """CORS must execute OUTSIDE SecurityMiddleware.
 
@@ -189,7 +222,6 @@ class TestCorsPreflight:
         assert response.headers.get("access-control-allow-origin") == "http://localhost:3000"
 
 
-@pytest.mark.unit
 class TestExceptionHandlers:
     """Tests for custom exception handlers."""
 
@@ -251,7 +283,6 @@ class TestExceptionHandlers:
         assert response.json()["detail"] == "Internal server error"
 
 
-@pytest.mark.unit
 class TestLifespan:
     """Tests for the lifespan context manager."""
 
@@ -315,7 +346,6 @@ class TestLifespan:
                         )
 
 
-@pytest.mark.unit
 class TestGetAppFactory:
     """Tests for the cached get_app() factory (CLN-JD-03)."""
 
