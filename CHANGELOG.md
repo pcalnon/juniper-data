@@ -46,14 +46,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   event loop, waiting for `_version_lock` and the file lock. A named create held `_version_lock` for its
   whole save, so a read during one stalled every request, `/v1/health` included, for seconds with a large
   dataset. A read now hands its access to a thread of its own and answers without waiting.
+  - Reads of a dataset that arrive while its access is waiting are counted together, in one write.
   - `GET /{dataset_id}/access` waits for the accesses already handed over, so it counts every read answered
     before it. A recording that fails is logged by type only.
 - **LocalFS locks sixteen fixed stripes, `locks/{0..f}.lock`, not one file per dataset id.** The per-id
-  files were created on first use and never removed, so every request naming an absent id left one behind,
-  and on a volume out of inodes `DELETE`, batch delete and expired-dataset cleanup answered `500` and
-  deleted nothing.
-  - Taking a lock needs no free inode. A lock whose stripe is missing and cannot be created takes the
-    storage root itself, so a full volume can still be cleaned up after an upgrade.
+  files were created on first use and never removed, so every write request naming an absent id left one
+  behind, and on a volume out of inodes `DELETE`, batch delete and expired-dataset cleanup answered `500`
+  for a dataset that had no lock file yet.
+  - Taking a lock needs no free inode. A lock whose stripe cannot be created or opened takes the
+    storage root itself, so a full volume can still be cleaned up after an upgrade, and `locks/` left by a
+    run as another user stops nothing.
   - `locks/` and its stripes are opened without following a symlink. **Anything at `locks` that is not a
     real directory stops the store from opening.**
   - Two processes share a stripe for one dataset in sixteen, so a second process holding a stripe delays
@@ -63,9 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     files, not the stripes, so the two do not exclude each other.
 - **A stored file that leads out of the storage root is a generic `500`, not the caller's `400`.** It is
   logged by type only. `/filter` used to return the error's text, which names the dataset id, as its `400`
-  detail; it now decodes its cursor before calling the store, so only the cursor's own error is a `400`.
+  detail; it now decodes its cursor before calling the store, so no store error's text reaches a detail.
   - Two routes answer the batch as usual: batch delete lists such an id in `not_found`, and batch-create
-    reports the item failed.
+    reports the item failed, still logging the error with its traceback.
   - The artifact route still serves a dataset whose metadata file leads out of the root, without a
     validator, and no longer records an access for it. The attempt failed on every download, and asyncio
     logged a traceback carrying the dataset id.

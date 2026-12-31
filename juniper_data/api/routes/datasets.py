@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
@@ -90,39 +90,60 @@ def set_store(store: DatasetStore) -> None:
 # (round-1 validation of the #438 fix-forward, lane B M-1). It must not run on the loop's
 # default executor either: that pool serves the routes' own store I/O, and accesses queued
 # behind a held lock would take its threads. So a read hands its access over and never waits.
-# One worker keeps the recordings in the order the reads were answered; a failure is logged by
-# type only, because its message can carry the caller's id (ERR-08).
+# One recording rewrites a whole metadata document, so it is slower than a read: reads of a dataset
+# that is already waiting are added to its pending count, and one recording writes them all. The
+# queue then holds at most one entry per dataset, however fast the reads arrive. A failure is
+# logged by type only, because its message can carry the caller's id (ERR-08).
 _ACCESS_RECORDER_THREAD_NAME = "juniper-data-access-recorder"
 _access_recorder: ThreadPoolExecutor | None = None
 _access_recorder_guard = threading.Lock()
+_pending_accesses: dict[tuple[DatasetStore, str], int] = {}
 
 
-def _record_access(store: DatasetStore, dataset_id: str) -> None:
+def _record_pending_accesses(store: DatasetStore, dataset_id: str) -> None:
+    with _access_recorder_guard:
+        count = _pending_accesses.pop((store, dataset_id), 0)
+    if not count:
+        return
     try:
-        store.record_access(dataset_id)
+        store.record_access(dataset_id, count)
     except Exception as exc:  # noqa: BLE001 -- an access that cannot be recorded must not fail anything else
         logger.warning("Could not record an access (%s)", type(exc).__name__)
 
 
 def record_access_later(store: DatasetStore, dataset_id: str) -> None:
-    """Hand one access to the recorder thread. Never waits for it, or for any lock."""
+    """Hand one access to the recorder thread. Never waits for it, or for any store lock, and never raises."""
     global _access_recorder
+    key = (store, dataset_id)
     with _access_recorder_guard:
+        _pending_accesses[key] = _pending_accesses.get(key, 0) + 1
+        if _pending_accesses[key] > 1:
+            return
         if _access_recorder is None:
             _access_recorder = ThreadPoolExecutor(max_workers=1, thread_name_prefix=_ACCESS_RECORDER_THREAD_NAME)
-        _access_recorder.submit(_record_access, store, dataset_id)
+        try:
+            _access_recorder.submit(_record_pending_accesses, store, dataset_id)
+        except RuntimeError as exc:  # no thread can be started; the read itself was fine
+            del _pending_accesses[key]
+            logger.warning("Could not record an access (%s)", type(exc).__name__)
+
+
+def _accesses_recorded() -> Future[None] | None:
+    """A future that completes once every access handed over so far is recorded; ``None`` when there is no recorder."""
+    with _access_recorder_guard:
+        if _access_recorder is None:
+            return None
+        try:
+            return _access_recorder.submit(lambda: None)
+        except RuntimeError:  # no thread can be started, so nothing is being recorded
+            return None
 
 
 def drain_access_recorder(timeout: float | None = None) -> None:
-    """Wait until every access handed over so far is recorded.
-
-    Blocking: call it from a worker thread, never on the event loop. ``GET /{dataset_id}/access``
-    does, so the counters it serves include every access answered before it.
-    """
-    with _access_recorder_guard:
-        recorder = _access_recorder
-    if recorder is not None:
-        recorder.submit(lambda: None).result(timeout)
+    """Block until every access handed over so far is recorded. Never call it on the event loop."""
+    recorded = _accesses_recorded()
+    if recorded is not None:
+        recorded.result(timeout)
 
 
 def shutdown_access_recorder() -> None:
@@ -1097,7 +1118,11 @@ async def get_dataset_access_stats(
     Raises:
         HTTPException: 404 if dataset not found.
     """
-    await asyncio.to_thread(drain_access_recorder)
+    # Awaited, not waited for in a thread: while another process holds a lock, these waits would
+    # otherwise take every thread of the pool the other routes' store I/O runs on.
+    recorded = _accesses_recorded()
+    if recorded is not None:
+        await asyncio.wrap_future(recorded)
     meta = await asyncio.to_thread(store.get_meta, dataset_id)
     if meta is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Dataset '{dataset_id}' not found")

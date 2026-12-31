@@ -5,7 +5,7 @@ Project:     Juniper
 Sub-Project: juniper-data
 Application: ad-hoc verification
 Author:      Paul Calnon
-Version:     1.4.0
+Version:     1.5.0
 License:     MIT
 
 WHY THIS EXISTS
@@ -18,8 +18,8 @@ Other tests may go red too; only the named ones are checked.
 
 WHAT IT COVERS, EXACTLY
 -----------------------
-Every test in ``juniper_data/tests/unit/test_conditional_requests.py`` -- 111 -- is named by
-at least one arm. 100 are a must-fail of some arm, so this run shows each can fail. The other
+Every test in ``juniper_data/tests/unit/test_conditional_requests.py`` -- 119 -- is named by
+at least one arm. 108 are a must-fail of some arm, so this run shows each can fail. The other
 11 are named only as controls: the run shows they stay green under a nearby mutation, not that
 they can fail. They are ``test_access_endpoint_serves_the_counters_uncached``,
 ``test_a_304_on_the_artifact_is_recorded_as_an_access``,
@@ -86,6 +86,13 @@ symlink after startup followed (M81; L-2); one bad stripe stopping the rest (M83
 ``locks/`` removed mid-run never opened again (M85). M86 came with them, for a regression the
 held descriptors themselves introduced, caught before it shipped: a storage root removed and
 made again never opened again, so every write failed until a restart.
+
+M87-M96 were added when round-2 validation, on the branch merged with ``main`` on 2026-12-31, found
+the recorder's queue growing without limit under plain reads (M87), ``/access`` taking the default
+pool's threads (M88) and a thread limit failing good reads (M89); lock entries of another user
+stopping the store or its writes (M90, M91); the locks left behind by a storage root renamed or
+removed (M92, M93); and descriptors, the root lock and staged files whose release no test pinned
+(M94-M96).
 
 Run from the repo root::
 
@@ -334,13 +341,15 @@ PER_ID_PATH = '        _validate_dataset_id(dataset_id)\n        return f"{datas
 # Where the reads hand their access to the recorder (M10, M68 on the metadata read; M59, M60, M70
 # on the artifact route, whose guards skip only a file the store refused).
 RECORD_ON_METADATA_READ = "    record_access_later(store, dataset_id)\n    return response\n"
+# Where /access waits for the recorder (M69 removes it, M88 moves it into the default thread pool).
+ACCESS_WAIT = "    recorded = _accesses_recorded()\n    if recorded is not None:\n        await asyncio.wrap_future(recorded)\n"
 RECORD_ON_200 = "    if not metadata_refused:\n        record_access_later(store, dataset_id)\n\n    return StreamingResponse(\n"
 RECORD_ON_ORPHAN_304 = "            if not metadata_refused:\n                record_access_later(store, dataset_id)\n            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)\n"
 
 # The app's mapping of a storage fault to a 500 (M61 removes it).
 FAULT_TO_500 = (
     "        if isinstance(exc, StorageContainmentError):\n"
-    '            logging.getLogger("juniper_data").error("Storage fault: %s -- a stored file resolves outside the storage root", type(exc).__name__)\n'
+    '            logging.getLogger("juniper_data").error("Storage fault: %s -- a stored file leads out of the storage root, or its lock directory is not a real directory", type(exc).__name__)\n'
     "            return JSONResponse(\n"
     "                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,\n"
     '                content={"detail": "Internal server error"},\n'
@@ -404,6 +413,16 @@ def not_a_directory(kind: str) -> str:
     return node(STRIPES, f"test_a_locks_entry_that_is_not_a_real_directory_fails_the_store_when_it_opens[{kind}]")
 
 
+def unopenable(entry: str) -> str:
+    """The node id of one case of the lock-entries-the-service-may-not-open test."""
+    return node(STRIPES, f"test_lock_entries_the_service_may_not_open_fall_back_to_the_root[{entry}]")
+
+
+def root_change(change: str) -> str:
+    """The node id of one case of the storage-root-path-changes test."""
+    return node(STRIPES, f"test_the_locks_follow_the_storage_root_when_its_path_changes[{change}]")
+
+
 def upgrade(route: str) -> str:
     """The node id of one case of the full-volume upgrade test."""
     return node(STRIPES, f"test_a_volume_out_of_inodes_since_before_the_upgrade_still_deletes[{route}]")
@@ -425,6 +444,10 @@ ROOT_EXCLUDES = node(STRIPES, "test_a_lock_on_the_storage_root_excludes_every_st
 LEGACY = node(STRIPES, "test_the_lock_files_an_earlier_version_left_are_removed_when_the_store_opens")
 ROOT_FALLBACK = node(STRIPES, "test_a_stripe_that_cannot_be_made_is_replaced_by_an_exclusive_lock_on_the_root")
 LOCKS_REMADE = node(STRIPES, "test_a_locks_directory_removed_while_the_store_runs_is_made_again")
+SHARED_RECORDING = node(RECORDING, "test_reads_of_a_dataset_that_is_already_waiting_share_one_recording")
+WAITS_ALONE = node(RECORDING, "test_waiting_for_the_counters_holds_up_no_other_request")
+NO_THREAD = node(RECORDING, "test_reads_are_answered_when_the_recorder_cannot_start_a_thread")
+RELEASED = node(STRIPES, "test_a_released_lock_leaves_no_descriptor_and_no_lock_on_the_root")
 ROOT_REMADE = node(STRIPES, "test_a_storage_root_made_again_while_the_store_runs_is_opened_again")
 ALL_CREATES = [creates(case) for case in ("create-unnamed", "create-named", "batch-create-unnamed", "batch-create-named")]
 ALL_NO_INODE = [no_inode(route) for route in ("delete", "batch-delete", "cleanup-expired")]
@@ -970,7 +993,7 @@ MUTATIONS = [
     Mutation(
         name="M69: /access serves the counters without waiting for the recorder",
         why="a client that reads and then asks for the count would not see its own read",
-        edits=[(ROUTES, "    await asyncio.to_thread(drain_access_recorder)\n", "")],
+        edits=[(ROUTES, ACCESS_WAIT, "")],
         must_fail=[COUNTS_WAIT],
         must_still_pass=[node(ACCESS, "test_access_endpoint_serves_the_counters_uncached")],
     ),
@@ -984,7 +1007,7 @@ MUTATIONS = [
     Mutation(
         name="M71: a failed recording is logged with its message",
         why="ERR-08: the message can carry the caller's id",
-        edits=[(ROUTES, '        logger.warning("Could not record an access (%s)", type(exc).__name__)\n', '        logger.warning("Could not record an access (%s)", exc)\n')],
+        edits=[(ROUTES, 'must not fail anything else\n        logger.warning("Could not record an access (%s)", type(exc).__name__)\n', 'must not fail anything else\n        logger.warning("Could not record an access (%s)", exc)\n')],
         must_fail=[LOGGED_BY_TYPE],
         must_still_pass=[TRANSIENT],
     ),
@@ -1097,9 +1120,80 @@ MUTATIONS = [
     Mutation(
         name="M86: a storage root removed and made again is not opened again",
         why="the root descriptor points at a directory that is gone, so locks/ cannot be made through it and every write fails until a restart",
-        edits=[(LOCAL_FS, "                root = self._reopen_root()\n                os.mkdir(LOCK_DIR_NAME, 0o700, dir_fd=root)\n", "                raise\n")],
+        edits=[(LOCAL_FS, "        self._follow_storage_root()\n", "")],
         must_fail=[ROOT_REMADE],
         must_still_pass=[LOCKS_REMADE, ABSENT_IDS],
+    ),
+    # ---- Round 6: round-2 validation of the #438 fix-forward ----
+    Mutation(
+        name="M87: every read queues a recording of its own",
+        why="round-2 validation: plain reads outran the recorder, so /access and shutdown waited for minutes and a kill lost the counts",
+        edits=[(ROUTES, "        _pending_accesses[key] = _pending_accesses.get(key, 0) + 1\n        if _pending_accesses[key] > 1:\n            return\n", "        _pending_accesses[key] = 1\n"), (ROUTES, "        count = _pending_accesses.pop((store, dataset_id), 0)\n", "        _pending_accesses.pop((store, dataset_id), 0)\n        count = 1\n")],
+        must_fail=[SHARED_RECORDING],
+        must_still_pass=[COUNTS_WAIT],
+    ),
+    Mutation(
+        name="M88: /access waits in a thread of the default pool",
+        why="round-2 validation: forty waiters took every thread, and every other route with store I/O waited with them",
+        edits=[(ROUTES, ACCESS_WAIT, "    await asyncio.to_thread(drain_access_recorder)\n")],
+        must_fail=[WAITS_ALONE],
+        must_still_pass=[COUNTS_WAIT],
+    ),
+    Mutation(
+        name="M89: a recorder that cannot start a thread fails the read",
+        why="round-2 validation: a good read became a 500 at a thread limit",
+        edits=[(ROUTES, "            del _pending_accesses[key]\n", "            raise\n")],
+        must_fail=[NO_THREAD],
+        must_still_pass=[COUNTS_WAIT],
+    ),
+    Mutation(
+        name="M90: a locks/ the service may not open stops the store",
+        why="round-2 validation: one run as root left a 0700 locks/, and the service no longer started",
+        edits=[(LOCAL_FS, "not a real directory in the storage root; the store will not lock through it\") from None\n            if exc.errno not in _LOCK_ENTRY_UNAVAILABLE:\n", "not a real directory in the storage root; the store will not lock through it\") from None\n            if True:\n")],
+        must_fail=[unopenable("locks")],
+        must_still_pass=[unopenable("stripes"), not_a_directory("file")],
+    ),
+    Mutation(
+        name="M91: a stripe the service may not open fails the write",
+        why="round-2 validation: every create, edit and delete answered 500",
+        edits=[(LOCAL_FS, "                pass  # missing: created below\n            except OSError as exc:\n                if exc.errno in _LOCK_ENTRY_UNAVAILABLE:\n", "                pass  # missing: created below\n            except OSError as exc:\n                if False:\n")],
+        must_fail=[unopenable("stripes")],
+        must_still_pass=[unopenable("locks"), LIVE],
+    ),
+    Mutation(
+        name="M92: the locks stay in a storage root that was renamed",
+        why="round-2 validation: a process started on the new root was not excluded, and updates were lost",
+        edits=[(LOCAL_FS, "        if os.path.samestat(current, os.fstat(self._descriptors[_ROOT])):\n", "        if True:\n")],
+        must_fail=[root_change("replaced"), ROOT_REMADE],
+        must_still_pass=[LOCKS_REMADE],
+    ),
+    Mutation(
+        name="M93: a storage root that is gone is not made again",
+        why="round-2 validation: every delete and create answered 500 until a restart, where 0.19.1 went on",
+        edits=[(LOCAL_FS, "            self._base_path.mkdir(parents=True, exist_ok=True)\n            current =", "            raise\n            current =")],
+        must_fail=[root_change("gone")],
+        must_still_pass=[root_change("replaced")],
+    ),
+    Mutation(
+        name="M94: each lock leaves its descriptor open",
+        why="round-2 validation: no test noticed a descriptor leaked by every read and write",
+        edits=[(LOCAL_FS, "            if stripe is not None:\n                os.close(stripe)\n", "            pass\n")],
+        must_fail=[RELEASED],
+        must_still_pass=[ABSENT_IDS],
+    ),
+    Mutation(
+        name="M95: the root is never unlocked",
+        why="round-2 validation: any process that has to lock the root would wait forever",
+        edits=[(LOCAL_FS, "                fcntl.flock(root, fcntl.LOCK_UN)\n", "                pass\n")],
+        must_fail=[RELEASED],
+        must_still_pass=[ABSENT_IDS],
+    ),
+    Mutation(
+        name="M96: a late create leaves its staged artifact behind",
+        why="round-2 validation: nothing noticed the temporary files",
+        edits=[(STORE, "        finally:\n            staged.discard()\n", "        finally:\n            pass\n")],
+        must_fail=[late_create("unnamed"), late_create("named")],
+        must_still_pass=[CREATE_WINDOW],
     ),
 ]
 

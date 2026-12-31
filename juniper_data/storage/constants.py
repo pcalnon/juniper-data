@@ -39,7 +39,7 @@ LOCK_FILE_SUFFIX: str = ".lock"
 # The lock files are a FIXED set of stripes in this subdirectory of the storage root,
 # created when the store is: a dataset locks stripe ``sha256(id)`` mod
 # ``LOCK_STRIPE_COUNT``. A lock file per dataset id was created on first use and never
-# removed, so every request naming an absent id left one behind, and a delete needed a
+# removed, so every write request naming an absent id left one behind, and a delete needed a
 # free inode before it could free anything.
 LOCK_DIR_NAME: str = "locks"
 # 16: in-process writers are already serialised by ``DatasetStore._version_lock``, so a

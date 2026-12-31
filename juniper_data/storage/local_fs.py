@@ -51,10 +51,11 @@ logger = logging.getLogger(__name__)
 _ROOT = "root"
 _LOCKS = "locks"
 
-# Why creating a file or directory can fail when nothing is wrong with the request: no inode or
-# block left, no quota, a read-only volume, or no write permission. A lock then falls back to
-# the storage root, which needs no new inode (``LocalFSDatasetStore._meta_write_lock``).
-_NO_NEW_ENTRY = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EACCES, errno.EPERM})
+# Why creating or opening a lock entry can fail when nothing is wrong with the request: no inode or
+# block left, no quota, a read-only volume, or no permission -- on an entry another user made, too.
+# A lock then falls back to the storage root, which the store already holds open
+# (``LocalFSDatasetStore._meta_write_lock``).
+_LOCK_ENTRY_UNAVAILABLE = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EACCES, errno.EPERM})
 
 
 def _stripe_file_name(stripe: int) -> str:
@@ -132,7 +133,7 @@ class LocalFSDatasetStore(DatasetStore):
         self._resolved_base = self._base_path.resolve()
         self._lock_dir = self._base_path / LOCK_DIR_NAME
         # Descriptors held for the store's life. The storage root is opened once -- again only if
-        # it is removed and made again -- and ``locks/`` once, without following a symlink: a
+        # its path comes to name another directory -- and ``locks/`` once, without following a symlink: a
         # stripe is then opened THROUGH that descriptor, so a ``locks`` swapped for a symlink
         # after startup is never followed. The root is also the lock of last resort, which needs
         # no inode (``_meta_write_lock``). Nothing closes a store, so they are closed when it is
@@ -147,12 +148,10 @@ class LocalFSDatasetStore(DatasetStore):
     def _open_lock_dir(self) -> int | None:
         """Open ``locks/`` in the storage root, creating it if it is absent, and keep the descriptor.
 
-        When the directory the root descriptor holds is gone -- the storage root was removed, and
-        perhaps made again -- the root is opened again first (``_reopen_root``).
-
         Returns:
-            The descriptor, or ``None`` when the directory is absent and cannot be created -- the
-            volume is out of inodes, read-only, or not writable. Every lock then falls back to
+            The descriptor, or ``None`` when the directory cannot be created or opened -- the
+            volume is out of inodes or read-only, or another user owns the directory (it is made
+            0700, so one run as root leaves such a one). Every lock then falls back to
             the storage root (``_meta_write_lock``), and this is tried again at the next lock.
 
         Raises:
@@ -163,15 +162,11 @@ class LocalFSDatasetStore(DatasetStore):
         """
         root = self._descriptors[_ROOT]
         try:
-            try:
-                os.mkdir(LOCK_DIR_NAME, 0o700, dir_fd=root)
-            except FileNotFoundError:
-                root = self._reopen_root()
-                os.mkdir(LOCK_DIR_NAME, 0o700, dir_fd=root)
+            os.mkdir(LOCK_DIR_NAME, 0o700, dir_fd=root)
         except FileExistsError:
             pass
         except OSError as exc:
-            if exc.errno not in _NO_NEW_ENTRY:
+            if exc.errno not in _LOCK_ENTRY_UNAVAILABLE:
                 raise
             logger.warning("Could not create the lock directory in %s (%s); every lock falls back to the storage root until it exists", self._base_path, type(exc).__name__)
             return None
@@ -180,21 +175,33 @@ class LocalFSDatasetStore(DatasetStore):
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                 raise StorageContainmentError(f"{self._lock_dir} is not a real directory in the storage root; the store will not lock through it") from None
-            raise
+            if exc.errno not in _LOCK_ENTRY_UNAVAILABLE:
+                raise
+            logger.warning("Could not open the lock directory in %s (%s); every lock falls back to the storage root until it can be opened", self._base_path, type(exc).__name__)
+            return None
         self._descriptors[_LOCKS] = fd
         return fd
 
-    def _reopen_root(self) -> int:
-        """Open the storage root again, by path, in place of a descriptor whose directory is gone.
+    def _follow_storage_root(self) -> None:
+        """Drop the held descriptors when the storage root's path now names another directory.
 
-        ``mkdir`` through a descriptor fails with ``ENOENT`` only when the directory it holds was
-        removed. Every other operation of this store finds the root by path, so the locks follow
-        it to a root made again at that path; if there is none, the ``FileNotFoundError`` stands.
+        Every other operation of this store finds the root by path. So when it is removed, or
+        renamed and made again, the locks must move to the directory that is there now, where a
+        process started since takes them: through the old descriptors the two would not exclude
+        each other. A root that is gone is made again, as taking a lock always did.
         """
+        try:
+            current = os.stat(self._base_path)
+        except FileNotFoundError:
+            self._base_path.mkdir(parents=True, exist_ok=True)
+            current = os.stat(self._base_path)
+        if os.path.samestat(current, os.fstat(self._descriptors[_ROOT])):
+            return
         fd = os.open(self._base_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         os.close(self._descriptors[_ROOT])
         self._descriptors[_ROOT] = fd
-        return fd
+        if _LOCKS in self._descriptors:
+            os.close(self._descriptors.pop(_LOCKS))
 
     def _create_lock_stripes(self) -> None:
         """Create every lock stripe now, so that taking a lock never needs a new inode.
@@ -297,8 +304,9 @@ class LocalFSDatasetStore(DatasetStore):
         ``O_CREAT`` first, so the normal path creates nothing and needs no free inode.
 
         Returns:
-            The stripe's descriptor, or ``None`` when it is missing and cannot be created (no
-            inode, a read-only or unwritable directory): the caller then locks the root.
+            The stripe's descriptor, or ``None`` when it cannot be opened or created (another
+            user's file, no inode, a read-only or unwritable directory): the caller then locks
+            the root.
         """
         flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
         for _attempt in range(2):
@@ -307,8 +315,14 @@ class LocalFSDatasetStore(DatasetStore):
                 locks = self._open_lock_dir()
                 if locks is None:
                     return None
-            with contextlib.suppress(FileNotFoundError):
+            try:
                 return os.open(name, flags, dir_fd=locks)
+            except FileNotFoundError:
+                pass  # missing: created below
+            except OSError as exc:
+                if exc.errno in _LOCK_ENTRY_UNAVAILABLE:
+                    return None
+                raise
             try:
                 # 0o600: the lock file carries no data -- it exists only as an flock target --
                 # so nothing needs to read it and a world-readable mode is pure exposure
@@ -320,7 +334,7 @@ class LocalFSDatasetStore(DatasetStore):
                 # ``locks`` now, and try once more.
                 os.close(self._descriptors.pop(_LOCKS))
             except OSError as exc:
-                if exc.errno in _NO_NEW_ENTRY:
+                if exc.errno in _LOCK_ENTRY_UNAVAILABLE:
                     return None
                 raise
         return None
@@ -348,22 +362,24 @@ class LocalFSDatasetStore(DatasetStore):
         -- delays this process's lock takers on every dataset of that stripe, for as long as
         the other process holds it.
 
-        When the stripe is missing and cannot be created -- the volume is out of inodes, or
-        the directory is not writable -- the lock is taken on the storage root itself,
-        exclusively, which needs no inode. Every stripe lock also holds the root SHARED, so a
+        When the stripe cannot be opened or created -- the volume is out of inodes, or the
+        directory or the stripe belongs to another user -- the lock is taken on the storage root
+        itself, exclusively, which needs no inode. Every stripe lock also holds the root SHARED, so a
         root lock taken by any process excludes every stripe lock, and stripes still exclude
         only each other. Callers hold ``_version_lock`` first, so no two threads of a process
         are ever in here at once -- and the root's lock relies on that: a ``flock`` belongs to
         the open descriptor, which every lock this store takes shares, so one thread's unlock
-        would release another's.
+        would release another's. For the same reason a store must be opened after a ``fork``, not
+        before it. The exclusive root lock waits until no stripe lock is held anywhere, and
+        ``flock`` is not fair, so other processes that write without a pause can hold it off.
 
         ``flock`` is advisory and per-host. It orders writers on one machine, including
         separate uvicorn workers, but is not a distributed lock and gives no guarantee
         over NFS.
         """
         name = self._stripe_name(dataset_id)
+        self._follow_storage_root()
         stripe = self._open_lock_stripe(name)
-        # Read only now: opening the stripe can replace the root's descriptor (``_reopen_root``).
         root = self._descriptors[_ROOT]
         try:
             fcntl.flock(root, fcntl.LOCK_EX if stripe is None else fcntl.LOCK_SH)

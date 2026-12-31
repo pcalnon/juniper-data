@@ -1574,7 +1574,7 @@ lock (`stage_save`), and under them only re-checks existence, allocates a named 
 writes the metadata and renames both files: on LocalFS a few file operations, not the seconds a
 large save takes -- plus, for a named create, the listing that allocates its version
 (`list_versions`), which reads every dataset's metadata unless it is cached. A store that stages
-nothing -- every one but LocalFS -- still saves whole under the locks, as every create did before.
+nothing -- every one but LocalFS -- still saves whole under the locks, as a named create always did.
 Every other lock taker in the process waits for the holder; so does one in another process on the
 same lock stripe (below).
 
@@ -1584,11 +1584,15 @@ records an access, and `record_access` takes both locks. It used to run on the e
 with it, `/v1/health` included, until every save queued ahead of the read had finished -- measured,
 before the staging above, at 6.6 s for one 80 MB create and 10.5 s for two. A read now hands its
 access to the access recorder, one thread of its own (`juniper_data/api/routes/datasets.py`), and
-answers without waiting for it. The recorder records accesses in the order they were handed over, logs a failure
+answers without waiting for it. A recording rewrites a whole metadata document, so it is slower than
+a read: reads of a dataset that is already waiting are added to its count and share one write, and
+at most one entry per dataset is ever queued. The recorder logs a failure
 by type only (ERR-08), and is shut down, after recording what is queued, when the app stops. It is
 not the loop's default executor: that pool serves the routes' own store I/O, and accesses queued
 behind a held lock would take its threads. `GET /{dataset_id}/access` waits for the accesses already
-handed over, so the counters it serves include every read answered before it.
+handed over, so the counters it serves include every read answered before it. It awaits them, and
+holds no thread of that pool while it does; there is no time limit, so while another process holds a
+lock, `/access` waits as long as a write would.
 `TestAccessRecordingNeverBlocksTheLoop` pins it: reads and `/v1/health` answer at once while another
 thread holds `_version_lock`.
 
@@ -1603,18 +1607,22 @@ class's no-op one, with `flock`: advisory, per host, and no guarantee across hos
 lock files are a fixed set of sixteen stripes in `<storage_path>/locks/`, created with the store; a
 dataset locks stripe `sha256(id)` mod 16. The store opens the storage root and `locks/` once, when
 it opens, `locks/` without following a symlink, and keeps both descriptors -- it opens the root
-again, by path, only if that directory is removed and made again; a stripe is opened
+again only if its path comes to name another directory (checked at each lock, because everything
+else finds the root by path), and makes a root that is gone again; a stripe is opened
 THROUGH `locks/`'s descriptor, with `O_NOFOLLOW` and without `O_CREAT`. So a symlink planted at a
 stripe is refused, a `locks` swapped for a symlink after startup is never followed, and taking a
 lock needs no free inode. Anything at `locks` that is not a real directory -- a symlink, even one
 pointing inside the root, or a file -- stops the store from opening; the service used to start over
 a file there and answer every write with a 500. Creating the stripes is best effort, stripe by
 stripe: one that cannot be made does not stop the others, and a stripe missing then is created
-when first locked, once the directory is writable. A lock whose stripe is missing and cannot be
+when first locked, once the directory is writable. A lock whose stripe cannot be opened or
 created -- on a volume already out of inodes when the store opened, `locks/` itself could not be
-made -- is taken on the storage root instead, exclusively, which needs no inode; every stripe lock
-holds the root shared, so the two exclude each other. The first form created a lock file per
-dataset id on first use and never removed it, so every request naming an absent id left one behind,
+made; and one run as another user, root say, leaves entries this one may not open -- is taken on the
+storage root instead, exclusively, which needs no inode; every stripe lock
+holds the root shared, so the two exclude each other. The root lock waits until nobody holds a
+stripe, so other processes writing without a pause can hold it off: a warning in the log says when
+`locks/` cannot be used, and the remedy is to fix its owner or the volume. The first form created a lock file per
+dataset id on first use and never removed it, so every write request naming an absent id left one behind,
 and `DELETE` needed a free inode before it could free anything -- on a volume out of inodes, deletes
 answered 500. The lock files an earlier version left directly in the root, `<dataset_id>.meta.json.lock`,
 are removed when the store opens. Two processes of different versions on one directory do not
@@ -1624,9 +1632,9 @@ takers on every dataset of that stripe, one in sixteen, until it lets go. `TestL
 stripes: absent ids leave no file; the delete paths work with no free inode (simulated), after an
 upgrade on a full volume too; a symlink planted at a stripe, before or after the store opens, is
 refused; a `locks` swapped after startup is not followed; a `locks` that is not a directory fails
-the store; an unwritable directory still opens; a stripe that cannot be made is replaced by an
-exclusive lock on the root, which excludes every stripe lock; a `locks/` removed while the store
-runs is made again; a storage root removed and made again is opened again; and an earlier
+the store; an unwritable directory still opens; a stripe that cannot be made, or that the service may not open,
+is replaced by an exclusive lock on the root, which excludes every stripe lock; a `locks/` removed while the store
+runs is made again; the locks follow a storage root that is removed or replaced; and an earlier
 version's lock files are removed.
 The Redis and Postgres stores inherit the no-op, so for them the check and the write are
 atomic within one process only. **`CachedDatasetStore` is not covered at all**: a cache fill on an

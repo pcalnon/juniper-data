@@ -44,7 +44,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     configure_logging(settings.log_level, settings.log_format, "juniper-data")
     # After logging is configured: opening the store can warn -- a lock directory it could not
-    # create -- or refuse, and either must reach the log as a formatted record.
+    # create -- and the warning must reach the log as a formatted record.
     store = LocalFSDatasetStore(storage_path)
     datasets.set_store(store)
     configure_sentry(settings.sentry_dsn, "juniper-data", __version__, send_pii=settings.sentry_send_pii, traces_sample_rate=settings.sentry_traces_sample_rate)
@@ -247,7 +247,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # the storage directory is not. Logged by TYPE only -- the message names the
         # caller-supplied id, and ERR-08 keeps caller strings out of log records.
         if isinstance(exc, StorageContainmentError):
-            logging.getLogger("juniper_data").error("Storage fault: %s -- a stored file resolves outside the storage root", type(exc).__name__)
+            logging.getLogger("juniper_data").error("Storage fault: %s -- a stored file leads out of the storage root, or its lock directory is not a real directory", type(exc).__name__)
             return JSONResponse(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 content={"detail": "Internal server error"},

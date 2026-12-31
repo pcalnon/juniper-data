@@ -364,11 +364,13 @@ class DatasetStore(ABC):
         """
         raise NotImplementedError("list_all_metadata not implemented for this storage backend")
 
-    def record_access(self, dataset_id: str) -> None:
+    def record_access(self, dataset_id: str, count: int = 1) -> None:
         """Record an access to a dataset (updates last_accessed_at and access_count).
 
         Args:
             dataset_id: Unique identifier for the dataset.
+            count: How many accesses to add. The access recorder merges the reads of a dataset
+                that arrive while it is busy, and records them with one write.
 
         CONC-12 / BUG-JD-11 (Phase 3D): the read-modify-write on
         ``access_count`` happens across three calls — ``get_meta``, the
@@ -392,7 +394,7 @@ class DatasetStore(ABC):
             meta = self.get_meta(dataset_id)
             if meta is not None:
                 meta.last_accessed_at = datetime.now(UTC)
-                meta.access_count += 1
+                meta.access_count += count
                 self.update_meta(dataset_id, meta)
 
     def update_tags(
@@ -620,7 +622,7 @@ class DatasetStore(ABC):
         LocalFS the compressed artifact, the expensive part, so the locks are held only for the
         check, the version (a named create lists every version of its name), the metadata write
         and the renames. A store that stages nothing does its whole :meth:`save` under the
-        locks, as every create did before staging existed.
+        locks, as a named create did before staging existed.
         """
         staged = self.stage_save(dataset_id, arrays)
         try:

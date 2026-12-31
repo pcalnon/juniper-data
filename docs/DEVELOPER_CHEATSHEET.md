@@ -132,7 +132,7 @@ Seven backends extend `DatasetStore` (`juniper_data/storage/base.py`):
 | HuggingFace Hub            | `HuggingFaceDatasetStore` | `datasets` |
 | Kaggle                     | `KaggleDatasetStore`      | `kaggle`   |
 
-Default filesystem layout: `{JUNIPER_DATA_STORAGE_PATH}/{dataset_id}.meta.json` + `.npz`. Optional backends use lazy imports; missing packages degrade gracefully. Factory helpers: `get_redis_store()`, `get_hf_store()`, `get_postgres_store()`, `get_kaggle_store()`.
+Default filesystem layout: `{JUNIPER_DATA_STORAGE_PATH}/{dataset_id}.meta.json` + `.npz`, and `locks/{0..f}.lock`. Optional backends use lazy imports; missing packages degrade gracefully. Factory helpers: `get_redis_store()`, `get_hf_store()`, `get_postgres_store()`, `get_kaggle_store()`.
 
 ### Postgres model-derived schema
 
