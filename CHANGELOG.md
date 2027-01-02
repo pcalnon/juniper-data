@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`scripts/juniper-data@.service`'s install steps create `data/`.** A new clone has none, the unit's `ReadWritePaths` names it, and
+  systemd then fails the start with status 226/NAMESPACE. Found by starting the unit under systemd 259 in a container; with
+  the directory there it runs and logs to `/var/log/juniper/juniper-data.log`.
 - **`POST /v1/datasets` can no longer save inside a conditional `PATCH`'s window.** 0.17.0 made every
   route that edits or deletes a dataset take `update_tags`' two locks, but a create did not:
   `save_versioned` never took the cross-process file lock, and took `_version_lock` only for a named

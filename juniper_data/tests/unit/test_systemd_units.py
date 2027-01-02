@@ -51,6 +51,12 @@ def test_system_unit_appends_both_streams_under_its_logs_directory():
     assert re.search(r"^#\s+sudo install -d .* /var/log/juniper$", SYSTEM_UNIT.read_text(encoding="utf-8"), re.MULTILINE)
 
 
+def test_system_unit_install_creates_the_directory_a_new_clone_lacks():
+    # A ReadWritePaths entry without "-" has to exist: systemd otherwise fails the start with 226/NAMESPACE.
+    assert "/home/%i/Development/python/Juniper/juniper-data/data" in _values(SYSTEM_UNIT, "ReadWritePaths")
+    assert re.search(r"^#\s+sudo -u alice mkdir -p \S+/juniper-data/data$", SYSTEM_UNIT.read_text(encoding="utf-8"), re.MULTILINE)
+
+
 def test_system_unit_runs_as_its_instance_and_not_from_roots_home():
     assert _values(SYSTEM_UNIT, "User") == ["%i"]
     assert "%h" not in SYSTEM_UNIT.read_text(encoding="utf-8")
