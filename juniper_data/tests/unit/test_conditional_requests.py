@@ -12,17 +12,24 @@ split, ``access_count`` / ``last_accessed_at`` sat in the body and changed on ev
 so any honest hash of the body changed with them -- a strong validator was impossible.
 """
 
+import asyncio
 import contextlib
+import errno
 import fcntl
 import json
 import logging
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import AsyncIterator, Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
 import numpy as np
@@ -38,8 +45,13 @@ from juniper_data.api.http_cache import MAX_PRECONDITION_FIELD_LENGTH, body_etag
 from juniper_data.api.routes import datasets
 from juniper_data.api.settings import Settings
 from juniper_data.core.models import DatasetMeta, PublicDatasetMeta
+from juniper_data.storage import local_fs
+from juniper_data.storage.base import DatasetStore, StorageContainmentError
 from juniper_data.storage.local_fs import LocalFSDatasetStore
 from juniper_data.storage.memory import InMemoryDatasetStore
+
+if TYPE_CHECKING:
+    from juniper_data.storage.base import StagedSave
 
 COUNTERS = ("access_count", "last_accessed_at")
 
@@ -146,7 +158,12 @@ def _file_lock_is_held(store: LocalFSDatasetStore, dataset_id: str) -> bool:
     is refused a non-blocking lock while the store holds one -- even in this process, which is
     what lets a single-process test see the lock another PROCESS would wait on.
     """
-    fd = os.open(store._lock_path(dataset_id), os.O_CREAT | os.O_RDWR, 0o600)
+    return _flock_is_held(store._lock_path(dataset_id))
+
+
+def _flock_is_held(path: Path) -> bool:
+    """Whether anyone -- this process included -- holds an ``flock`` on the file at ``path`` right now."""
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -156,6 +173,62 @@ def _file_lock_is_held(store: LocalFSDatasetStore, dataset_id: str) -> bool:
         return False
     finally:
         os.close(fd)
+
+
+def _root_is_locked_exclusively(storage: Path) -> bool:
+    """Whether anyone holds an EXCLUSIVE ``flock`` on the storage root: a shared probe is refused only then."""
+    fd = os.open(storage, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _flock_is_held_on_directory(path: Path) -> bool:
+    """Whether anyone holds an ``flock`` of either kind on the directory at ``path``."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    else:
+        return False
+    finally:
+        os.close(fd)
+
+
+class _LockHolder:
+    """Holds a ``threading.Lock`` in ANOTHER thread, as a writer mid-save would, until released -- or ``limit`` seconds at most.
+
+    The bound keeps a regression from hanging the suite: a read that waits for the lock on the
+    event loop completes only when the holder gives up, and the test sees how long that took.
+    """
+
+    def __init__(self, lock: threading.Lock, limit: float = 10.0) -> None:
+        self._lock = lock
+        self._limit = limit
+        self._held = threading.Event()
+        self._release = threading.Event()
+        self._thread = threading.Thread(target=self._hold, daemon=True)
+
+    def _hold(self) -> None:
+        with self._lock:
+            self._held.set()
+            self._release.wait(self._limit)
+
+    def __enter__(self) -> "_LockHolder":
+        self._thread.start()
+        assert self._held.wait(_RACE_TIMEOUT_SECONDS), "the holder never took the lock"
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self._release.set()
+        self._thread.join(_RACE_TIMEOUT_SECONDS)
 
 
 class _AnnouncingLock:
@@ -243,6 +316,131 @@ def _race_a_held_conditional_patch(client: TestClient, store: LocalFSDatasetStor
     if failures:
         raise failures[0]
     return first, responses["patch"], responses["rival"]
+
+
+def _checked_before_it_existed(store: LocalFSDatasetStore, monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+    """Arrange for the NEXT ``get_meta`` to find nothing, and return the function that arms it.
+
+    That is what a create sees when it checks for its dataset before a rival's copy exists: the
+    route's existence check passes, the create generates, and only the store's own check, under
+    the locks, can find that the dataset has appeared since. It is armed from inside the racing
+    request, so no earlier read is affected.
+    """
+    real_get_meta = store.get_meta
+    armed: list[bool] = []
+
+    def get_meta(dataset_id: str) -> DatasetMeta | None:
+        if armed:
+            armed.clear()
+            return None
+        return real_get_meta(dataset_id)
+
+    monkeypatch.setattr(store, "get_meta", get_meta)
+    return lambda: armed.append(True)
+
+
+class _OrderProbingLock:
+    """Stands in for ``DatasetStore._version_lock``, and records on each entry whether the file lock is already held.
+
+    Every taker must take ``_version_lock`` first and the file lock second, or two threads taking
+    them in opposite orders deadlock. Nothing else observes the order: a delete that took the file
+    lock first still ran under both, so the tests of what a delete holds passed, and only an
+    interleaving test noticed -- as a timeout, 36 seconds later.
+    """
+
+    def __init__(self, store: LocalFSDatasetStore, dataset_id: str) -> None:
+        self._lock = threading.Lock()
+        self._store = store
+        self._dataset_id = dataset_id
+        self.file_lock_held_on_entry: list[bool] = []
+
+    def __enter__(self) -> "_OrderProbingLock":
+        self.file_lock_held_on_entry.append(_file_lock_is_held(self._store, self._dataset_id))
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+
+def _entry_exists(path: str | os.PathLike[str], dir_fd: int | None) -> bool:
+    try:
+        os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+class _NoFreeInodes:
+    """Stands in for ``os`` inside ``local_fs``: creating a file or a directory fails with ENOSPC, as on a volume out of inodes.
+
+    Only ``local_fs``'s own ``os.open`` and ``os.mkdir`` calls see it: the lock directory, the
+    stripes, and the storage root it opens. Opening what exists needs no inode, and neither does
+    anything else a delete does. A name is looked up relative to ``dir_fd``, as the call does.
+    """
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(os, name)
+
+    @staticmethod
+    def open(path: str | os.PathLike[str], flags: int, mode: int = 0o600, *, dir_fd: int | None = None) -> int:
+        if flags & os.O_CREAT and not _entry_exists(path, dir_fd):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), os.fspath(path))
+        return os.open(path, flags, mode, dir_fd=dir_fd)
+
+    @staticmethod
+    def mkdir(path: str | os.PathLike[str], mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        if not _entry_exists(path, dir_fd):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), os.fspath(path))
+        os.mkdir(path, mode, dir_fd=dir_fd)
+
+
+def _probe_create_phases(store: LocalFSDatasetStore, monkeypatch: pytest.MonkeyPatch) -> dict[str, list[tuple[bool, bool]]]:
+    """Record, at each half of a create's save, whether ``_version_lock`` and the dataset's file lock are held.
+
+    ``stage`` writes the compressed artifact and must hold neither; ``commit`` checks nothing and
+    renames, and must hold both. Returns the two lists, which fill as creates run.
+    """
+    phases: dict[str, list[tuple[bool, bool]]] = {"stage": [], "commit": []}
+    if not hasattr(store, "stage_save"):
+        # A tree from before staging: the whole save is what a create does under its locks, and
+        # nothing is staged -- which is what ``stage`` staying empty then says.
+        real_save = store.save
+
+        def probing_save(dataset_id: str, meta: DatasetMeta, arrays: dict[str, np.ndarray]) -> None:
+            phases["commit"].append((store._version_lock.locked(), _file_lock_is_held(store, dataset_id)))
+            real_save(dataset_id, meta, arrays)
+
+        monkeypatch.setattr(store, "save", probing_save)
+        return phases
+    real_stage = store.stage_save
+
+    def probing_stage(dataset_id: str, arrays: dict[str, np.ndarray]) -> "StagedSave":
+        phases["stage"].append((store._version_lock.locked(), _file_lock_is_held(store, dataset_id)))
+        staged = real_stage(dataset_id, arrays)
+        real_commit = staged.commit
+
+        def probing_commit(meta: DatasetMeta) -> None:
+            phases["commit"].append((store._version_lock.locked(), _file_lock_is_held(store, dataset_id)))
+            real_commit(meta)
+
+        staged.commit = probing_commit  # type: ignore[method-assign]
+        return staged
+
+    monkeypatch.setattr(store, "stage_save", probing_stage)
+    return phases
+
+
+def _lead_out_of_the_store(stored: Path, outside: Path) -> None:
+    """Replace a stored file with an absolute symlink to a copy outside the storage root: valid content, in the wrong place."""
+    outside.mkdir(exist_ok=True)
+    elsewhere = outside / stored.name
+    elsewhere.write_bytes(stored.read_bytes())
+    stored.unlink()
+    stored.symlink_to(elsewhere)
 
 
 @contextlib.asynccontextmanager
@@ -805,6 +1003,64 @@ class TestPreconditionsRespectExistence:
             store.get_meta(dataset_id)
         assert not isinstance(refused.value, InvalidDatasetIdError)
 
+    def test_serving_a_dataset_whose_metadata_leads_out_of_the_store_logs_nothing_that_carries_its_id(self, localfs: tuple[TestClient, LocalFSDatasetStore], tmp_path, caplog: pytest.LogCaptureFixture) -> None:
+        # ``record_access`` reads the same metadata, so it failed the same way -- inside an
+        # event-loop callback, where asyncio logged "Exception in callback" at ERROR with a
+        # traceback ending in the store's message, which names the id. On every 200 and every
+        # 304. ERR-08 keeps caller strings out of log records, and the route's own warning keeps
+        # to the exception type.
+        client, store = localfs
+        dataset_id = _create(client)
+        other = _create(client, seed=2)
+        _lead_out_of_the_store(store._meta_path(dataset_id), tmp_path / "outside")
+        with caplog.at_level(logging.DEBUG):
+            assert client.get(f"/v1/datasets/{dataset_id}/artifact").status_code == 200
+            assert client.get(f"/v1/datasets/{dataset_id}/artifact", headers={"If-None-Match": "*"}).status_code == 304
+            # Accesses are recorded on the recorder's thread, and reading any dataset's counters
+            # waits for every access handed over before it.
+            assert client.get(f"/v1/datasets/{other}/access").status_code == 200
+        loud = [record for record in caplog.records if record.levelno >= logging.WARNING]
+        assert [record.getMessage().split(";")[0] for record in loud if record.name.startswith("juniper_data")] == ["Artifact download: dataset metadata unreadable (StorageContainmentError)"] * 2, "control: the route's own warning, once per request, and no failed recording"
+        assert [record.getMessage() for record in loud if record.name == "asyncio"] == [], "an event-loop callback failed"
+        # Formatting renders any traceback too, which is where the id travelled.
+        assert not any(dataset_id in logging.Formatter("%(message)s").format(record) for record in loud)
+
+    @pytest.mark.parametrize("target", ["metadata", "filter", "artifact-npz"])
+    def test_a_stored_file_that_leads_out_of_the_store_is_a_generic_500(self, target: str, localfs: tuple[TestClient, LocalFSDatasetStore], tmp_path, caplog: pytest.LogCaptureFixture) -> None:
+        # A storage fault, from a request that was fine. It was answered 400 "Invalid request
+        # parameters", logged at DEBUG only -- and ``/filter`` answered 400 with the store's
+        # message, which names the dataset id, as its detail. On the artifact route an ``.npz``
+        # that leads out of the root is refused, as it should be, but with the same 400.
+        client, store = localfs
+        dataset_id = _create(client)
+        stored = store._npz_path(dataset_id) if target == "artifact-npz" else store._meta_path(dataset_id)
+        _lead_out_of_the_store(stored, tmp_path / "outside")
+        url = {"metadata": f"/v1/datasets/{dataset_id}", "filter": "/v1/datasets/filter", "artifact-npz": f"/v1/datasets/{dataset_id}/artifact"}[target]
+        with caplog.at_level(logging.DEBUG, logger="juniper_data"):
+            response = client.get(url)
+        assert response.status_code == 500, response.text
+        assert response.json() == {"detail": "Internal server error"}
+        assert dataset_id not in response.text
+        faults = [record for record in caplog.records if record.name.startswith("juniper_data") and record.levelno >= logging.ERROR]
+        assert len(faults) == 1, [record.getMessage() for record in faults]
+        assert "StorageContainmentError" in faults[0].getMessage(), "the operator gets the exception TYPE"
+        assert faults[0].exc_info is None
+        loud = [record for record in caplog.records if record.levelno >= logging.WARNING]
+        assert not any(dataset_id in logging.Formatter("%(message)s").format(record) for record in loud)
+
+    def test_a_malformed_filter_cursor_is_still_the_callers_400_naming_the_cursor(self, localfs: tuple[TestClient, LocalFSDatasetStore]) -> None:
+        # /filter used to turn EVERY ValueError from the store into a 400 carrying its text, which
+        # is how a malformed cursor got its own message. It now decodes the cursor before calling
+        # the store: that error alone is the caller's, and it keeps its detail.
+        from juniper_data.storage.base import decode_cursor
+
+        client, _store = localfs
+        response = client.get("/v1/datasets/filter", params={"cursor": "not-a-real-cursor"})
+        assert response.status_code == 400
+        with pytest.raises(ValueError) as refused:
+            decode_cursor("not-a-real-cursor")
+        assert response.json()["detail"] == str(refused.value), "the cursor's own error, not the handler's generic detail"
+
 
 @pytest.mark.unit
 class TestIfMatch:
@@ -938,7 +1194,8 @@ class TestConditionalWriteIsAtomic:
     ``_version_lock``, or inside it but outside the cross-process lock; the route evaluating it
     itself and handing the store ``None``; and another writer that takes neither lock --
     ``PATCH /batch-tags`` and ``DELETE`` did, and a delete landing in the window turned the
-    PATCH into a 200 for a dataset that was gone.
+    PATCH into a 200 for a dataset that was gone. So did a create: it checked that its dataset
+    was absent before generating, and saved without the file lock.
     """
 
     def test_the_store_evaluates_the_precondition_under_its_version_lock(self, store: InMemoryDatasetStore) -> None:
@@ -1059,6 +1316,442 @@ class TestConditionalWriteIsAtomic:
         assert "etag" not in response.headers
         assert store.get_meta(dataset_id) is None
 
+    def test_a_create_cannot_land_inside_a_conditional_patchs_window(self, localfs: tuple[TestClient, LocalFSDatasetStore], monkeypatch: pytest.MonkeyPatch) -> None:
+        # A create checks that its dataset is absent BEFORE it generates, which can take seconds,
+        # and saved without the file lock -- without any lock, unnamed. A create of the same id
+        # whose check ran before the dataset existed could therefore save inside a conditional
+        # PATCH's window, and the PATCH then wrote its stale copy over the create.
+        client, store = localfs
+        dataset_id = _create(client)
+        arm = _checked_before_it_existed(store, monkeypatch)
+
+        def create_again(c: TestClient) -> httpx.Response:
+            arm()
+            return c.post("/v1/datasets", json={"generator": "spiral", "params": {"n_spirals": 2, "n_points_per_spiral": 20, "seed": 1}, "persist": True, "tags": ["from-create"]})
+
+        first, patched, created = _race_a_held_conditional_patch(client, store, monkeypatch, dataset_id, create_again)
+        assert first == "waited for the lock", "the create saved inside the conditional PATCH's window"
+        assert patched.status_code == 200
+        assert created.status_code == 201
+        assert created.json()["dataset_id"] == dataset_id, "the rival must create the SAME dataset, or nothing was raced"
+        tags = store.get_meta(dataset_id).tags
+        assert {"before", "mine"} <= set(tags), "the PATCH's acknowledged edit must survive"
+        assert "from-create" not in tags, "a create must write nothing over a dataset that exists by then"
+
+    @pytest.mark.parametrize("case", ["unnamed", "named", "different-content"])
+    def test_a_late_create_of_an_existing_dataset_writes_nothing_and_answers_with_the_stored_one(self, case: str, localfs: tuple[TestClient, LocalFSDatasetStore], monkeypatch: pytest.MonkeyPatch) -> None:
+        # Two creates of one id, both past the route's existence check: the later save replaced a
+        # create already answered 201. Checking again under the locks makes create-if-absent
+        # atomic, and the late create then describes the dataset that IS stored -- as a cache hit
+        # does -- not the copy it did not write. For a NAMED dataset too, which also allocates a
+        # version; and when the late create's content differs from what is stored, as an
+        # unseeded generator's can under one id.
+        client, store = localfs
+        body = {"generator": "spiral", "params": {"n_spirals": 2, "n_points_per_spiral": 20, "seed": 1}, "persist": True}
+        if case == "named":
+            body["name"] = "late-named"
+        early = client.post("/v1/datasets", json={**body, "tags": ["early"], "description": "early"})
+        assert early.status_code == 201
+        dataset_id = early.json()["dataset_id"]
+        if case == "different-content":
+            meta = store.get_meta(dataset_id)
+            meta.checksum = "00" * 32
+            assert store.update_meta(dataset_id, meta)
+        stored = store._meta_path(dataset_id).read_bytes()
+        _checked_before_it_existed(store, monkeypatch)()
+        late = client.post("/v1/datasets", json={**body, "tags": ["late"], "description": "late", "ttl_seconds": 3600})
+        assert late.status_code == 201
+        assert late.json()["dataset_id"] == dataset_id, "the late create must name the SAME dataset, or nothing was raced"
+        assert store._meta_path(dataset_id).read_bytes() == stored, "the late create must write nothing"
+        assert list(store.base_path.glob("*.tmp")) == [], "the artifact the late create staged must be removed"
+        described = late.json()["meta"]
+        assert (described["tags"], described["description"], described["expires_at"]) == (["early"], "early", None), "the late create must describe what is stored"
+
+    @pytest.mark.parametrize(("route", "name"), [("create", None), ("create", "named"), ("batch-create", None), ("batch-create", "named")], ids=["create-unnamed", "create-named", "batch-create-unnamed", "batch-create-named"])
+    def test_every_route_that_creates_holds_both_locks(self, route: str, name: str | None, localfs: tuple[TestClient, LocalFSDatasetStore], monkeypatch: pytest.MonkeyPatch) -> None:
+        # The flock is what orders a create against a PATCH in another worker process. A named
+        # create took ``_version_lock`` only, to allocate its version; an unnamed one took nothing.
+        client, store = localfs
+        phases = _probe_create_phases(store, monkeypatch)
+        item = {"generator": "spiral", "params": {"n_spirals": 2, "n_points_per_spiral": 20, "seed": 4}, "persist": True}
+        if name is not None:
+            item["name"] = name
+        response = client.post("/v1/datasets", json=item) if route == "create" else client.post("/v1/datasets/batch-create", json={"datasets": [item]})
+        assert response.status_code == 201, response.text
+        assert phases["commit"] == [(True, True)], f"{route} must commit under _version_lock and the cross-process lock"
+
+    def test_a_create_stages_its_artifact_before_it_takes_either_lock(self, localfs: tuple[TestClient, LocalFSDatasetStore], monkeypatch: pytest.MonkeyPatch) -> None:
+        # Compressing and writing the artifact is the expensive part of a create -- seconds for a
+        # large dataset -- and every other writer in the process, and in any other process on the
+        # dataset's stripe, waits while the locks are held. It needs neither: only the check, the
+        # version and the renames do.
+        client, store = localfs
+        phases = _probe_create_phases(store, monkeypatch)
+        response = client.post("/v1/datasets", json={"generator": "spiral", "params": {"n_spirals": 2, "n_points_per_spiral": 20, "seed": 5}, "persist": True})
+        assert response.status_code == 201, response.text
+        assert phases["stage"] == [(False, False)], "the artifact must be written before either lock is taken"
+        assert phases["commit"] == [(True, True)], "control: the commit holds both, and the probe can see them"
+
+    @pytest.mark.parametrize("taker", ["record_access", "update_tags", "delete_under_lock", "save_versioned"])
+    def test_every_lock_taker_enters_the_version_lock_before_the_file_lock(self, taker: str, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # One order everywhere, or two threads taking the locks in opposite orders deadlock. The
+        # stand-in records whether the file lock is already held as ``_version_lock`` is entered;
+        # the probe inside the store's write shows the file lock IS held there, so a False on
+        # entry is an observation, not a probe that cannot see the lock.
+        store = LocalFSDatasetStore(tmp_path / "storage")
+        if taker != "save_versioned":
+            store.save("guarded", _stored_meta("guarded"), _arrays())
+        order = _OrderProbingLock(store, "guarded")
+        monkeypatch.setattr(store, "_version_lock", order)
+        held_inside: list[bool] = []
+        phases: dict[str, list[tuple[bool, bool]]] = {}
+        if taker == "save_versioned":
+            # A create writes under the locks only in its commit; its staging holds neither.
+            phases = _probe_create_phases(store, monkeypatch)
+        else:
+            write = {"record_access": "update_meta", "update_tags": "update_meta", "delete_under_lock": "delete"}[taker]
+            real_write = getattr(store, write)
+
+            def probing_write(*args: object) -> object:
+                held_inside.append(_file_lock_is_held(store, "guarded"))
+                return real_write(*args)
+
+            monkeypatch.setattr(store, write, probing_write)
+        call = {
+            "record_access": lambda: store.record_access("guarded"),
+            "update_tags": lambda: store.update_tags("guarded", ["b"], []),
+            "delete_under_lock": lambda: store.delete_under_lock("guarded"),
+            "save_versioned": lambda: store.save_versioned("guarded", _stored_meta("guarded"), _arrays()),
+        }[taker]
+        call()
+        if taker == "save_versioned":
+            held_inside = [file_lock for _version, file_lock in phases["commit"]]
+        assert order.file_lock_held_on_entry == [False], f"{taker} must enter _version_lock once, BEFORE it takes the file lock"
+        assert held_inside == [True], "control: the file lock is held inside, and the probe can see it"
+
+
+@pytest.mark.unit
+class TestLockStripes:
+    """LocalFS's cross-process locks are a fixed set of stripes, created with the store.
+
+    A lock file per dataset id was created on first use and never removed. Once every delete
+    and every batch edit took the lock, each request naming an absent id left one behind, and a
+    delete could not unlink anything until it had created one.
+    """
+
+    def test_requests_naming_absent_ids_leave_no_lock_files(self, localfs: tuple[TestClient, LocalFSDatasetStore]) -> None:
+        client, store = localfs
+        before = sorted(store.base_path.rglob("*"))
+        absent = ["absent-0000", "absent-0001", "absent-0002"]
+        deleted = client.delete(f"/v1/datasets/{absent[0]}")
+        assert deleted.status_code == 404
+        assert client.post("/v1/datasets/batch-delete", json={"dataset_ids": absent}).json()["not_found"] == absent
+        assert client.patch("/v1/datasets/batch-tags", json={"dataset_ids": absent, "add_tags": ["x"]}).json()["not_found"] == absent
+        assert client.patch(f"/v1/datasets/{absent[1]}/tags", json={"add_tags": ["x"]}).status_code == 404
+        assert sorted(store.base_path.rglob("*")) == before, "a request naming an absent id must create nothing"
+        assert sorted(path.name for path in (store.base_path / "locks").iterdir()) == [f"{stripe:x}.lock" for stripe in range(16)], "the stripes exist from the start"
+
+    @pytest.mark.parametrize("route", ["delete", "batch-delete", "cleanup-expired"])
+    def test_the_delete_paths_need_no_free_inode(self, route: str, localfs: tuple[TestClient, LocalFSDatasetStore], monkeypatch: pytest.MonkeyPatch) -> None:
+        # On a volume out of inodes, the operations that free space were the ones that failed:
+        # each had to create its dataset's lock file first, and answered 500 with nothing deleted.
+        client, store = localfs
+        store.save("doomed", _stored_meta("doomed", expires_at=datetime(2026, 9, 22, 21, 0, tzinfo=UTC)), _arrays())
+        monkeypatch.setattr(local_fs, "os", _NoFreeInodes())
+        with pytest.raises(OSError) as refused:
+            local_fs.os.open(store.base_path / "one-more-file", os.O_CREAT | os.O_RDWR, 0o600)
+        assert refused.value.errno == errno.ENOSPC, "control: the simulated volume must refuse a new file"
+        send = {
+            "delete": lambda: client.delete("/v1/datasets/doomed"),
+            "batch-delete": lambda: client.post("/v1/datasets/batch-delete", json={"dataset_ids": ["doomed"]}),
+            "cleanup-expired": lambda: client.post("/v1/datasets/cleanup-expired"),
+        }
+        response = send[route]()
+        assert response.status_code in (200, 204), response.text
+        assert store.get_meta("doomed") is None
+
+    def test_a_symlink_planted_at_a_lock_file_is_refused_not_followed(self, tmp_path) -> None:
+        # The lock file was opened with O_CREAT and without O_NOFOLLOW, so a symlink planted at it
+        # -- which takes write access to the storage directory -- was followed, and DELETE, batch
+        # delete and batch-tags each created the lock file outside the storage root.
+        store = LocalFSDatasetStore(tmp_path / "storage")
+        store.save("guarded", _stored_meta("guarded"), _arrays())
+        planted = tmp_path / "outside" / "planted.lock"
+        planted.parent.mkdir()
+        lock_path = store._lock_path("guarded")
+        # The directory is there once the store is. Creating it here keeps this test about following
+        # the symlink, not about WHEN the stripes are created: harness arm M57 names it as a control.
+        lock_path.parent.mkdir(exist_ok=True)
+        lock_path.unlink(missing_ok=True)
+        lock_path.symlink_to(planted)  # dangling, and outside the storage root
+        with pytest.raises(OSError):
+            store.delete_under_lock("guarded")
+        assert not planted.exists(), "the store followed a symlink out of its storage root"
+        assert store.get_meta("guarded") is not None, "nothing may be deleted without the lock"
+
+    def test_a_storage_directory_that_cannot_hold_the_stripes_still_opens(self, tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+        # Before the stripes existed, a store opened on any directory and failed only when it first
+        # wrote. Creating them must not make a read-only volume, or one out of inodes when the
+        # service first starts, fatal at startup: a stripe is then created when first locked.
+        monkeypatch.setattr(local_fs, "os", _NoFreeInodes())
+        with caplog.at_level(logging.WARNING, logger="juniper_data.storage.local_fs"):
+            store = LocalFSDatasetStore(tmp_path / "storage")
+        assert not (tmp_path / "storage" / "locks").exists()
+        assert [record.levelno for record in caplog.records if record.name == "juniper_data.storage.local_fs"] == [logging.WARNING]
+        monkeypatch.setattr(local_fs, "os", os)
+        store.save("guarded", _stored_meta("guarded"), _arrays())
+        assert store.update_tags("guarded", ["b"], []) is not None
+        assert store._lock_path("guarded").is_file(), "the stripe is created when first locked, once the directory is writable"
+
+    @pytest.mark.parametrize("route", ["delete", "batch-delete", "cleanup-expired"])
+    def test_a_volume_out_of_inodes_since_before_the_upgrade_still_deletes(self, route: str, tmp_path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+        # The upgrade path: an earlier version filled the volume -- with its per-id lock files,
+        # among other things -- and this one starts on it, so it cannot create ``locks/`` either.
+        # Every lock then needed the inode a delete is trying to free, and deletes answered 500.
+        # The lock falls back to the storage root, which needs no inode.
+        storage = tmp_path / "juniper_data_storage"
+        LocalFSDatasetStore(storage).save("doomed", _stored_meta("doomed", expires_at=datetime(2026, 9, 22, 21, 0, tzinfo=UTC)), _arrays())
+        shutil.rmtree(storage / "locks")
+        monkeypatch.setattr(local_fs, "os", _NoFreeInodes())
+        with caplog.at_level(logging.WARNING, logger="juniper_data.storage.local_fs"):
+            store = LocalFSDatasetStore(storage)
+        app = create_app(settings=Settings(storage_path=str(storage)))
+        datasets.set_store(store)
+        client = TestClient(app)
+        send = {
+            "delete": lambda: client.delete("/v1/datasets/doomed"),
+            "batch-delete": lambda: client.post("/v1/datasets/batch-delete", json={"dataset_ids": ["doomed"]}),
+            "cleanup-expired": lambda: client.post("/v1/datasets/cleanup-expired"),
+        }
+        response = send[route]()
+        assert response.status_code in (200, 204), response.text
+        assert store.get_meta("doomed") is None
+        assert not (storage / "locks").exists(), "control: the simulated volume never let the lock directory be created"
+
+    def test_the_lock_files_an_earlier_version_left_are_removed_when_the_store_opens(self, tmp_path) -> None:
+        # They lock nothing now, and on a volume they filled they are the inodes a delete needs.
+        # Only what matches exactly -- a valid dataset id, then ``.meta.json.lock``, directly in the
+        # root, and not a directory -- is removed.
+        storage = tmp_path / "storage"
+        (storage / "nested").mkdir(parents=True)
+        legacy = [storage / f"{dataset_id}.meta.json.lock" for dataset_id in ("spiral-3.0.0-0123456789abcdef", "absent-0001")]
+        kept = [storage / "notes.meta.json.lock.bak", storage / "nested" / "absent-0002.meta.json.lock", storage / "absent-0003.meta.json"]
+        for path in legacy + kept:
+            path.write_bytes(b"")
+        (storage / "absent-0004.meta.json.lock").mkdir()
+        LocalFSDatasetStore(storage)
+        assert [path.name for path in legacy if path.exists()] == [], "the lock files an earlier version left must go"
+        assert all(path.exists() for path in kept) and (storage / "absent-0004.meta.json.lock").is_dir(), "only an exact match is removed"
+
+    def test_a_symlink_planted_at_a_stripe_before_the_store_opens_is_not_followed(self, tmp_path) -> None:
+        # Creating the stripes opens each with O_CREAT: following a symlink planted there would
+        # create its target, outside the storage root. And one bad stripe used to stop the rest,
+        # so every other stripe then needed an inode when first locked.
+        storage = tmp_path / "storage"
+        (storage / "locks").mkdir(parents=True)
+        planted = tmp_path / "outside" / "planted.lock"
+        planted.parent.mkdir()
+        (storage / "locks" / "1.lock").symlink_to(planted)  # dangling, and outside the storage root
+        LocalFSDatasetStore(storage)
+        assert not planted.exists(), "creating the stripes followed a symlink out of the storage root"
+        created = sorted(path.name for path in (storage / "locks").iterdir() if path.is_file() and not path.is_symlink())
+        assert created == [f"{stripe:x}.lock" for stripe in range(16) if stripe != 1], "one bad stripe must not stop the others"
+
+    def test_a_symlink_to_a_live_file_planted_at_a_stripe_is_refused(self, tmp_path) -> None:
+        # Its target exists, so an open that followed it would succeed -- and lock a file outside
+        # the root, which excludes nobody who locks the real stripe.
+        store = LocalFSDatasetStore(tmp_path / "storage")
+        store.save("guarded", _stored_meta("guarded"), _arrays())
+        live = tmp_path / "outside" / "live.lock"
+        live.parent.mkdir()
+        live.write_bytes(b"")
+        lock_path = store._lock_path("guarded")
+        lock_path.unlink()
+        lock_path.symlink_to(live)
+        with pytest.raises(OSError) as refused:
+            store.update_tags("guarded", ["b"], [])
+        assert refused.value.errno == errno.ELOOP
+        assert store.get_meta("guarded").tags == [], "nothing may be written without the lock"
+
+    @pytest.mark.parametrize("kind", ["symlink-outside", "symlink-inside", "file"])
+    def test_a_locks_entry_that_is_not_a_real_directory_fails_the_store_when_it_opens(self, kind: str, tmp_path) -> None:
+        # A symlink there -- wherever it points -- or a file. The store used to open over a file
+        # and answer every write with a 500, from a service whose health check was green.
+        storage = tmp_path / "storage"
+        storage.mkdir()
+        if kind == "file":
+            (storage / "locks").write_bytes(b"")
+        else:
+            target = tmp_path / "outside" if kind == "symlink-outside" else storage / "elsewhere"
+            target.mkdir()
+            (storage / "locks").symlink_to(target)
+        with pytest.raises(StorageContainmentError):
+            LocalFSDatasetStore(storage)
+        if kind == "symlink-outside":
+            assert list((tmp_path / "outside").iterdir()) == [], "nothing may be created through the symlink"
+
+    def test_a_locks_directory_swapped_for_a_symlink_after_the_store_opens_is_not_followed(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The stripes are opened through the descriptor of the ``locks/`` the store opened, never
+        # by path: a ``locks`` replaced by a symlink later -- to a directory that even holds a
+        # stripe of the right name -- is not followed, and the lock stays where the others take it.
+        storage = tmp_path / "storage"
+        store = LocalFSDatasetStore(storage)
+        store.save("guarded", _stored_meta("guarded"), _arrays())
+        stripe = store._lock_path("guarded").name
+        (storage / "locks").rename(storage / "moved")
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / stripe).write_bytes(b"")
+        (storage / "locks").symlink_to(outside)
+        seen: list[tuple[bool, bool]] = []
+        real_update_meta = store.update_meta
+
+        def probing_update_meta(dataset_id: str, meta: DatasetMeta) -> bool:
+            seen.append((_flock_is_held(outside / stripe), _flock_is_held(storage / "moved" / stripe)))
+            return real_update_meta(dataset_id, meta)
+
+        monkeypatch.setattr(store, "update_meta", probing_update_meta)
+        assert store.update_tags("guarded", ["b"], []) is not None
+        assert seen == [(False, True)], "the lock must stay on the stripe the store opened, not follow the symlink"
+
+    def test_a_lock_on_the_storage_root_excludes_every_stripe_lock(self, tmp_path) -> None:
+        # The lock of last resort, when a stripe cannot be made, is the storage root, locked
+        # exclusively -- by a process on a full volume, say. Every stripe lock holds the root
+        # shared, so that process excludes everyone else, and stripes still exclude only each other.
+        store = LocalFSDatasetStore(tmp_path / "storage")
+        store.save("guarded", _stored_meta("guarded"), _arrays())
+        edited = threading.Event()
+
+        def edit() -> None:
+            if store.update_tags("guarded", ["b"], []) is not None:
+                edited.set()
+
+        root = os.open(tmp_path / "storage", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(root, fcntl.LOCK_EX)
+            editing = threading.Thread(target=edit)
+            editing.start()
+            assert not edited.wait(0.5), "a stripe lock was taken while another held the storage root"
+        finally:
+            fcntl.flock(root, fcntl.LOCK_UN)
+            os.close(root)
+        editing.join(_RACE_TIMEOUT_SECONDS)
+        assert edited.is_set(), "control: the edit completes once the root is free"
+        assert store.get_meta("guarded").tags == ["b"]
+
+    def test_a_stripe_that_cannot_be_made_is_replaced_by_an_exclusive_lock_on_the_root(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # ``locks/`` is there, but this dataset's stripe is not -- removed, or never made on a volume
+        # already full -- and cannot be made now. The lock falls back to the storage root, taken
+        # exclusively, instead of failing the write.
+        storage = tmp_path / "storage"
+        store = LocalFSDatasetStore(storage)
+        store.save("guarded", _stored_meta("guarded"), _arrays())
+        store._lock_path("guarded").unlink()
+        monkeypatch.setattr(local_fs, "os", _NoFreeInodes())
+        seen: list[bool] = []
+        real_update_meta = store.update_meta
+
+        def probing_update_meta(dataset_id: str, meta: DatasetMeta) -> bool:
+            seen.append(_root_is_locked_exclusively(storage))
+            return real_update_meta(dataset_id, meta)
+
+        monkeypatch.setattr(store, "update_meta", probing_update_meta)
+        assert store.update_tags("guarded", ["b"], []) is not None
+        assert seen == [True], "the edit must run under an exclusive lock on the storage root"
+        assert not store._lock_path("guarded").exists(), "control: the simulated volume never let the stripe be made"
+
+    def test_a_locks_directory_removed_while_the_store_runs_is_made_again(self, tmp_path) -> None:
+        # The store holds a descriptor to the ``locks/`` it opened. Once that directory is gone --
+        # removed by hand, say -- nothing can be made in it, so the store opens whatever is at
+        # ``locks`` now, making it if need be, and locks there.
+        storage = tmp_path / "storage"
+        store = LocalFSDatasetStore(storage)
+        store.save("guarded", _stored_meta("guarded"), _arrays())
+        shutil.rmtree(storage / "locks")
+        assert store.update_tags("guarded", ["b"], []) is not None
+        assert store._lock_path("guarded").is_file(), "the stripe is made again, in a new locks/"
+
+    def test_a_storage_root_made_again_while_the_store_runs_is_opened_again(self, tmp_path) -> None:
+        # The store holds a descriptor to the root it opened, and every other operation finds the
+        # root by path. Once that directory is removed and made again at the same path -- by hand,
+        # say -- the locks follow it: nothing can be made through the old descriptor, so every
+        # write would fail until the service restarted.
+        storage = tmp_path / "storage"
+        store = LocalFSDatasetStore(storage)
+        shutil.rmtree(storage)
+        storage.mkdir()
+        store.save("guarded", _stored_meta("guarded"), _arrays())
+        assert store.update_tags("guarded", ["b"], []) is not None
+        assert store.get_meta("guarded").tags == ["b"]
+        assert store._lock_path("guarded").is_file(), "the stripe is made in the new root's locks/"
+
+    @pytest.mark.parametrize("change", ["replaced", "gone"])
+    def test_the_locks_follow_the_storage_root_when_its_path_changes(self, change: str, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # ``replaced``: the root is renamed and another is made at its path. Everything else this
+        # store does finds the root by path, so a lock kept in the renamed directory would exclude
+        # nobody who opened the new one: two processes lost 239 of 600 accesses that way.
+        # ``gone``: a delete used to make the root again, and the service went on from there.
+        storage = tmp_path / "storage"
+        store = LocalFSDatasetStore(storage)
+        storage.rename(tmp_path / "moved")
+        if change == "gone":
+            assert store.delete_under_lock("absent") is False
+            assert storage.is_dir(), "taking a lock makes a missing root again"
+        else:
+            storage.mkdir()
+        store.save("guarded", _stored_meta("guarded"), _arrays())
+        stripe = store._lock_path("guarded").name
+        seen: list[tuple[bool, bool]] = []
+        real_update_meta = store.update_meta
+
+        def probing_update_meta(dataset_id: str, meta: DatasetMeta) -> bool:
+            seen.append((_flock_is_held(storage / "locks" / stripe), _flock_is_held(tmp_path / "moved" / "locks" / stripe)))
+            return real_update_meta(dataset_id, meta)
+
+        monkeypatch.setattr(store, "update_meta", probing_update_meta)
+        assert store.update_tags("guarded", ["b"], []) is not None
+        assert seen == [(True, False)], "the lock must be the one a store opened on the new root takes"
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file modes")
+    @pytest.mark.parametrize("entry", ["locks", "stripes"])
+    def test_lock_entries_the_service_may_not_open_fall_back_to_the_root(self, entry: str, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # ``locks/`` is made 0700 and its stripes 0600, so one run as another user -- root, say --
+        # leaves entries the service cannot open. That stopped it from starting, or failed every
+        # write; the storage root, which it can open, is locked instead.
+        storage = tmp_path / "storage"
+        LocalFSDatasetStore(storage).save("guarded", _stored_meta("guarded"), _arrays())
+        unopenable = [storage / "locks"] if entry == "locks" else sorted((storage / "locks").iterdir())
+        for path in unopenable:
+            path.chmod(0)
+        try:
+            store = LocalFSDatasetStore(storage)
+            seen: list[bool] = []
+            real_update_meta = store.update_meta
+
+            def probing_update_meta(dataset_id: str, meta: DatasetMeta) -> bool:
+                seen.append(_root_is_locked_exclusively(storage))
+                return real_update_meta(dataset_id, meta)
+
+            monkeypatch.setattr(store, "update_meta", probing_update_meta)
+            assert store.update_tags("guarded", ["b"], []) is not None
+            assert seen == [True], "the edit must run under an exclusive lock on the storage root"
+        finally:
+            for path in unopenable:
+                path.chmod(0o700)
+
+    @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="counts descriptors through /proc")
+    def test_a_released_lock_leaves_no_descriptor_and_no_lock_on_the_root(self, tmp_path) -> None:
+        # Every read and write takes a lock: one descriptor left behind by each would exhaust the
+        # process, and a root left locked would shut out any process that has to lock the root.
+        storage = tmp_path / "storage"
+        store = LocalFSDatasetStore(storage)
+        store.save("guarded", _stored_meta("guarded"), _arrays())
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(50):
+            store.record_access("guarded")
+        assert len(os.listdir("/proc/self/fd")) < before + 25, "taking a lock leaked a descriptor"
+        assert not _flock_is_held_on_directory(storage), "the storage root is still locked"
+
 
 @pytest.mark.unit
 class TestLatestContentLocation:
@@ -1081,6 +1774,159 @@ class TestLatestContentLocation:
         response = client.get("/v1/datasets/latest", params={"name": "cl-304"}, headers={"If-None-Match": etag})
         assert response.status_code == 304
         assert response.headers["content-location"] == f"/v1/datasets/{newest}"
+
+
+@pytest.mark.unit
+class TestAccessRecordingNeverBlocksTheLoop:
+    """``record_access`` waits for the store's locks, so nothing may run it on the event loop.
+
+    It did, through ``call_soon``: while a writer held ``_version_lock`` -- a create does, for its
+    save -- one read's access blocked the loop, and every request waited with it, ``/v1/health``
+    included. Measured on a live server: 6.6 s for one 80 MB create, 10.5 s for two (round-1
+    validation of the #438 fix-forward, lane B M-1).
+    """
+
+    # Far above a read's own cost, far below ``_LockHolder``'s limit: a read that waited for the
+    # lock takes the whole limit.
+    _PROMPT_SECONDS = 2.0
+
+    @pytest.mark.asyncio
+    async def test_reads_and_health_answer_at_once_while_a_writer_holds_the_lock(self, store: InMemoryDatasetStore, tmp_path) -> None:
+        # One event loop serves every request here, as in the service: httpx's ASGI transport runs
+        # the app on the test's own loop. The writer is another thread, holding the lock.
+        storage = tmp_path / "juniper_data_storage"
+        storage.mkdir()
+        app = create_app(settings=Settings(storage_path=str(storage)))
+        datasets.set_store(store)
+        timings: dict[str, float] = {}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            created = await client.post("/v1/datasets", json={"generator": "spiral", "params": {"n_spirals": 2, "n_points_per_spiral": 20, "seed": 1}, "persist": True})
+            dataset_id = created.json()["dataset_id"]
+            before = store.get_meta(dataset_id).access_count
+            with _LockHolder(DatasetStore._version_lock):
+                for label, url in (("metadata", f"/v1/datasets/{dataset_id}"), ("artifact", f"/v1/datasets/{dataset_id}/artifact"), ("health", "/v1/health")):
+                    started = time.monotonic()
+                    response = await client.get(url)
+                    timings[label] = time.monotonic() - started
+                    assert response.status_code == 200, (label, response.status_code)
+            assert max(timings.values()) < self._PROMPT_SECONDS, f"a request waited for the writer's lock: {timings}"
+            after = (await client.get(f"/v1/datasets/{dataset_id}/access")).json()["access_count"]
+        assert after == before + 2, "control: both reads were recorded, once the writer let go"
+
+    def test_the_access_counters_include_every_read_answered_before_them(self, client: TestClient, store: InMemoryDatasetStore) -> None:
+        # Accesses are recorded after their reads are answered, so ``/access`` waits for the ones
+        # handed over before it: a client that reads and then asks for the count sees its read.
+        dataset_id = _create(client)
+        before = client.get(f"/v1/datasets/{dataset_id}/access").json()["access_count"]
+        answered: dict[str, httpx.Response] = {}
+        with _LockHolder(DatasetStore._version_lock):
+            assert client.get(f"/v1/datasets/{dataset_id}").status_code == 200, "the read is answered while its access waits"
+            asking = threading.Thread(target=lambda: answered.update(access=client.get(f"/v1/datasets/{dataset_id}/access")))
+            asking.start()
+            asking.join(0.5)
+            assert asking.is_alive(), "the counters were served before the access they must include was recorded"
+        asking.join(_RACE_TIMEOUT_SECONDS)
+        assert answered["access"].json()["access_count"] == before + 1
+
+    def test_a_download_whose_metadata_read_fails_for_a_moment_is_still_counted(self, client: TestClient, store: InMemoryDatasetStore, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Only a file the store REFUSES (one that leads out of the root) skips the recording: the
+        # recording reads the same metadata and would only fail again. A transient failure -- a
+        # descriptor limit -- skipped it too, and a real download went uncounted.
+        dataset_id = _create(client)
+        real_get_meta = store.get_meta
+        before = client.get(f"/v1/datasets/{dataset_id}/access").json()["access_count"]
+        failures = [OSError(errno.EMFILE, os.strerror(errno.EMFILE))]
+
+        def get_meta_failing_once(target: str) -> DatasetMeta | None:
+            if failures:
+                raise failures.pop()
+            return real_get_meta(target)
+
+        monkeypatch.setattr(store, "get_meta", get_meta_failing_once)
+        assert client.get(f"/v1/datasets/{dataset_id}/artifact").status_code == 200
+        assert not failures, "control: the route's read did fail"
+        assert client.get(f"/v1/datasets/{dataset_id}/access").json()["access_count"] == before + 1
+
+    def test_an_access_that_cannot_be_recorded_is_logged_by_type_only(self, client: TestClient, store: InMemoryDatasetStore, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+        # It fails on the recorder's thread, after the read was answered; the message can carry the
+        # caller's id, and ERR-08 keeps caller strings out of log records.
+        dataset_id = _create(client)
+
+        def refuse(target: str, count: int = 1) -> None:
+            raise ValueError(f"cannot record {target}")
+
+        monkeypatch.setattr(store, "record_access", refuse)
+        with caplog.at_level(logging.DEBUG):
+            assert client.get(f"/v1/datasets/{dataset_id}").status_code == 200
+            assert client.get(f"/v1/datasets/{dataset_id}/access").status_code == 200
+        failed = [record for record in caplog.records if "record an access" in record.getMessage()]
+        assert [(record.levelno, record.getMessage()) for record in failed] == [(logging.WARNING, "Could not record an access (ValueError)")]
+        assert not any(dataset_id in logging.Formatter("%(message)s").format(record) for record in caplog.records if record.levelno >= logging.WARNING)
+
+    def test_reads_of_a_dataset_that_is_already_waiting_share_one_recording(self, client: TestClient, store: InMemoryDatasetStore, monkeypatch: pytest.MonkeyPatch) -> None:
+        # A recording rewrites a metadata document, so it is slower than a read. With one queued per
+        # read, 40 s of plain GETs left some 10,000 waiting: ``/access`` then took over a minute,
+        # shutdown as long, and a kill lost most of the counts.
+        dataset_id = _create(client)
+        before = client.get(f"/v1/datasets/{dataset_id}/access").json()["access_count"]
+        real_record_access = store.record_access
+        recordings: list[int] = []
+
+        def counting_record_access(target: str, count: int = 1) -> None:
+            recordings.append(count)
+            real_record_access(target, count)
+
+        monkeypatch.setattr(store, "record_access", counting_record_access)
+        with _LockHolder(DatasetStore._version_lock):
+            for _ in range(20):
+                assert client.get(f"/v1/datasets/{dataset_id}").status_code == 200
+        assert client.get(f"/v1/datasets/{dataset_id}/access").json()["access_count"] == before + 20, "every read is counted"
+        assert len(recordings) <= 2, f"one may have started before the others arrived; the rest share one: {recordings}"
+
+    @pytest.mark.asyncio
+    async def test_waiting_for_the_counters_holds_up_no_other_request(self, store: InMemoryDatasetStore, tmp_path) -> None:
+        # ``/access`` waits for a recording that waits for the writer's lock. It must not wait on the
+        # event loop, nor in a thread of the pool every other route's store I/O runs on -- which has
+        # one thread here, so a single waiter would take it all.
+        storage = tmp_path / "juniper_data_storage"
+        storage.mkdir()
+        app = create_app(settings=Settings(storage_path=str(storage)))
+        datasets.set_store(store)
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            created = await client.post("/v1/datasets", json={"generator": "spiral", "params": {"n_spirals": 2, "n_points_per_spiral": 20, "seed": 1}, "persist": True})
+            dataset_id = created.json()["dataset_id"]
+            with _LockHolder(DatasetStore._version_lock):
+                assert (await client.get(f"/v1/datasets/{dataset_id}")).status_code == 200
+                counters = asyncio.create_task(client.get(f"/v1/datasets/{dataset_id}/access"))
+                await asyncio.sleep(0.2)
+                started = time.monotonic()
+                assert (await client.get(f"/v1/datasets/{dataset_id}")).status_code == 200
+                waited = time.monotonic() - started
+                assert not counters.done(), "control: the counters were still waiting for the writer"
+            assert (await counters).status_code == 200
+        assert waited < self._PROMPT_SECONDS, f"a read waited {waited:.1f} s behind /access"
+
+    def test_reads_are_answered_when_the_recorder_cannot_start_a_thread(self, client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        # At a thread limit the access is lost, and logged; the read was fine and must not become a 500.
+        class _NoThreads:
+            def __init__(self, **_options: object) -> None:
+                """Takes what ``ThreadPoolExecutor`` takes."""
+
+            def submit(self, *_call: object) -> None:
+                raise RuntimeError("can't start new thread")
+
+            def shutdown(self, wait: bool = True) -> None:
+                """Nothing was started."""
+
+        dataset_id = _create(client)
+        datasets.shutdown_access_recorder()
+        monkeypatch.setattr(datasets, "ThreadPoolExecutor", _NoThreads)
+        try:
+            answers = {path: client.get(f"/v1/datasets/{dataset_id}{path}").status_code for path in ("", "/artifact", "/access")}
+        finally:
+            datasets.shutdown_access_recorder()
+        assert answers == {"": 200, "/artifact": 200, "/access": 200}
 
 
 @pytest.mark.unit
