@@ -1470,14 +1470,14 @@ long form of this section.
 | `GET /v1/datasets/{dataset_id}` | SHA-256 of the exact body | `If-Match` → 412; `If-None-Match` → 304 | a 304 is recorded as an access; a 412 is not |
 | `GET /v1/datasets/latest` | same as the canonical route's | as above | `Content-Location: /v1/datasets/<dataset_id>`; records no access, 200 or 304 |
 | `GET /v1/datasets/{dataset_id}/artifact` | WEAK, `W/"<checksum>"`; none if the metadata has no checksum | as above, for a target `store.exists()` confirms; an orphaned artifact is judged against no validator | a confirmed target's 304 is decided before the artifact is opened; a 412 is not an access |
-| `PATCH /v1/datasets/{dataset_id}/tags` | the NEW representation's | `If-Match` failing, `If-None-Match` matching, or either malformed → 412, nothing written | evaluated inside `update_tags`' locks, which every route that edits or deletes a dataset takes; `Content-Location` names `/v1/datasets/<dataset_id>` |
+| `PATCH /v1/datasets/{dataset_id}/tags` | the NEW representation's | `If-Match` failing, `If-None-Match` matching, or either malformed → 412, nothing written | evaluated inside `update_tags`' locks, which every route that creates, edits or deletes a dataset takes; `Content-Location` names `/v1/datasets/<dataset_id>` |
 
 All three reads send `Cache-Control: private, no-cache`. `private` because the key travels in
 `X-API-Key`, which RFC 9111 §3.5 does not oblige a shared cache to treat as authentication.
 `no-cache` — revalidate before every use — because none of these URIs is immutable: metadata
 changes with a tag edit, and **the artifact is not content-addressed**. `dataset_id` hashes the
-REQUEST, so a dataset deleted or expired and re-created serves whatever the generator now produces
-at the same URI (`equities` defaults `end_date` to today). The API primer
+REQUEST, so a dataset deleted (or expired and cleaned up) and then re-created serves whatever the
+generator now produces at the same URI (`equities` defaults `end_date` to today). The API primer
 (`juniper-ml/notes/JUNIPER_2026-08-13_JUNIPER-ECOSYSTEM_API-DESIGN-AND-IMPLEMENTATION-PRIMER.md`)
 prescribes `immutable` for the artifact on the content-addressed premise; that is rejected here —
 it would serve stale data for as long as it lasted. A 304 is cheap on the wire, not on the server:
@@ -1496,8 +1496,9 @@ lines is one list (§5.3), so the routes take it as `list[str]` and join the lin
 when it is not `*` or a well-formed entity-tag list (a tag embedded in garbage, `foo"<etag>"bar`, is
 not a list element), or when it is longer than 8192 characters (`MAX_PRECONDITION_FIELD_LENGTH`,
 counted over the joined lines). Only spaces and tabs -- RFC 9110 OWS -- may surround either, so a
-`*` wrapped in NBSP or NEL is malformed: those are obs-text a server passes through, and
-`str.strip()`, which removes them, read such a field as `*`. On a read, a malformed
+`*` wrapped in anything else is malformed. `str.strip()`, which removes every Unicode whitespace
+character, read `*` wrapped in NBSP or NEL (obs-text any server passes through) or, under h11, in
+one of the separators 0x1C-0x1F, as `*`. On a read, a malformed
 `If-None-Match` names nothing and the full body is served: a wrong 304 would leave a client on data
 it should not use. A malformed `If-Match`
 fails, read or write, and so does a malformed `If-None-Match` on `PATCH .../tags`: a 412, nothing
@@ -1521,11 +1522,23 @@ served without an `ETag`, as it was before validators existed, and a conditional
 orphan. That covers a corrupt document and a metadata file that leads out of the storage root:
 LocalFS refuses to follow it and raises `StorageContainmentError`, a storage fault. The fallback's
 warning names only the exception type, because a message or traceback can carry the
-caller-controlled id (ERR-08). A malformed `dataset_id` is not unreadable metadata:
+caller-controlled id (ERR-08). No access is recorded for a download whose metadata the store
+refused (`StorageContainmentError`): `record_access` reads the same metadata and would only fail
+again -- it used to, inside an event-loop callback that logged a traceback naming the id on every
+200 and 304. Any other failure may be transient, so the access is still handed to the recorder,
+which logs a failure by type only. A malformed `dataset_id` is not unreadable metadata:
 `InvalidDatasetIdError`, a `ValueError`, takes the same 400 every other route gives it.
-`StorageContainmentError` is a `ValueError` too, as the plain `ValueError` that check raised
-through 0.15.0 was, so batch delete still reports such an id as not found and the routes that do
-not degrade still answer 400; it is simply not the caller's error.
+`StorageContainmentError` is a `ValueError` too, as the plain `ValueError` that check raised through
+0.15.0 was, so batch delete still reports such an id as not found, and batch-create reports the
+item failed and goes on with the rest. Everywhere else the app's `ValueError` handler answers it as the server fault
+it is -- a generic 500, logged by type only -- where it used to answer 400 and blame the caller;
+and `/filter` no longer echoes its message, which named the id, as a 400 detail. The artifact route
+degrades only for its metadata: an `.npz` that leads out of the root is a 500 too. One such file
+fails `/filter`, `/stats`, `/versions`, `/latest`, expired-dataset cleanup and every named create
+for the whole store, since each reads every dataset's metadata. **Known issue:** only a file that
+leads out of the root is answered as a storage fault. A metadata document that does not parse
+raises the parser's `ValueError`, which the app still answers 400 "Invalid request parameters" --
+now with a generic detail -- on every route that reads it.
 
 **`PATCH .../tags` is an optimistic-concurrency write.** `update_tags` takes an optional
 `precondition`, evaluated against the CURRENT metadata inside its `_version_lock` and cross-process
@@ -1533,19 +1546,55 @@ write lock, before anything is written; the route passes one that recomputes the
 `ETag` exactly as the reads do, and a `False` raises `PreconditionFailedError` → 412. A check made in
 the route, outside those locks, could pass and then lose the race to another writer. So could a
 check inside them, if the other writer took neither: `PATCH /batch-tags` read and wrote in two
-unlocked hops and `DELETE` took no lock, so each could land between the check and the write, and
-the PATCH answered 200 over a lost edit or for a deleted dataset. Every route that edits or deletes
-a dataset now takes the same two locks in the same order: batch-tags through `update_tags`, and
-`DELETE`, batch delete and expired-dataset cleanup through `DatasetStore.delete_under_lock`, which
-wraps the store's own `delete`. The locks are taken there and never inside a `delete` override:
-`_version_lock` is one non-reentrant lock shared by every store, and `CachedDatasetStore.delete`
-calls two other stores' `delete`. A dataset removed by something outside the locks between the read
-and the write makes `update_meta` return `False`, and `update_tags` then returns `None` -- a 404, not
-a 200 with an `ETag`. `TestConditionalWriteIsAtomic` pins each part: the precondition runs under
-`_version_lock` and under the cross-process lock; a writer that lands after the route has decided
-still gets the 412; batch-tags and `DELETE`, sent while a PATCH is held between its check and its
-write, wait for its lock; every route that deletes holds both locks; and a dataset gone by the
-write is a 404.
+unlocked hops, `DELETE` took no lock, and a create saved with neither lock after checking, seconds
+earlier, that the dataset did not exist. Each could land between the check and the write, and the
+PATCH answered 200 over a lost edit, over a lost create, or for a deleted dataset. Every route that
+creates, edits or deletes a dataset now takes the same two locks in the same order: batch-tags
+through `update_tags`; `DELETE`, batch delete and expired-dataset cleanup through
+`DatasetStore.delete_under_lock`, which wraps the store's own `delete`; and `POST /v1/datasets` and
+`/batch-create` through `save_versioned`, which re-checks existence under the locks and, when the
+dataset is already there, writes nothing and returns it -- so a create no longer overwrites another
+create either. The locks are taken there and never inside a `delete` or `save` override:
+`_version_lock` is one non-reentrant lock shared by every store, and `CachedDatasetStore` calls two
+other stores' methods. A dataset removed by something outside the locks between the read and the
+write makes `update_meta` return `False`, and `update_tags` then returns `None` -- a 404, not a 200
+with an `ETag` -- unless, on LocalFS, the removal lands between `update_meta`'s own existence check
+and its rename: that one is still answered as applied, and leaves metadata without an artifact.
+`TestConditionalWriteIsAtomic` pins each part: the precondition runs under `_version_lock` and under
+the cross-process lock; a writer that lands after the route has decided still gets the 412;
+batch-tags, `DELETE` and a create, sent while a PATCH is held between its check and its write, wait
+for its lock; every route that deletes, and `save_versioned` for a named and an unnamed dataset,
+holds both locks; every lock taker enters `_version_lock` before the file lock; and a dataset gone
+by the write is a 404.
+
+**The cost of the locks.** `_version_lock` is process-global, and each of these store calls holds it
+for its whole length: a delete for its unlinks, batch-tags for each dataset's edit, and a create for
+its commit. A create compresses and writes its artifact to a temporary file BEFORE it takes either
+lock (`stage_save`), and under them only re-checks existence, allocates a named dataset's version,
+writes the metadata and renames both files: on LocalFS a few file operations, not the seconds a
+large save takes -- plus, for a named create, the listing that allocates its version
+(`list_versions`), which reads every dataset's metadata unless it is cached. A store that stages
+nothing -- every one but LocalFS -- still saves whole under the locks, as a named create always did.
+Every other lock taker in the process waits for the holder; so does one in another process on the
+same lock stripe (below).
+
+**Nothing on the event loop waits for a lock.** Every `GET /{dataset_id}` and artifact download
+records an access, and `record_access` takes both locks. It used to run on the event loop
+(`call_soon`), so while a writer held `_version_lock` one read stalled the loop, and every request
+with it, `/v1/health` included, until every save queued ahead of the read had finished -- measured,
+before the staging above, at 6.6 s for one 80 MB create and 10.5 s for two. A read now hands its
+access to the access recorder, one thread of its own (`juniper_data/api/routes/datasets.py`), and
+answers without waiting for it. A recording rewrites a whole metadata document, so it is slower than
+a read: reads of a dataset that is already waiting are added to its count and share one write, and
+at most one entry per dataset is ever queued. The recorder logs a failure
+by type only (ERR-08), and is shut down, after recording what is queued, when the app stops. It is
+not the loop's default executor: that pool serves the routes' own store I/O, and accesses queued
+behind a held lock would take its threads. `GET /{dataset_id}/access` waits for the accesses already
+handed over, so the counters it serves include every read answered before it. It awaits them, and
+holds no thread of that pool while it does; there is no time limit, so while another process holds a
+lock, `/access` waits as long as a write would.
+`TestAccessRecordingNeverBlocksTheLoop` pins it: reads and `/v1/health` answer at once while another
+thread holds `_version_lock`.
 
 **It is the only write that honours preconditions today.** A `DELETE /v1/datasets/{dataset_id}`
 does not evaluate its `If-Match`, although that target now carries a strong `ETag` a client could
@@ -1554,10 +1603,55 @@ other write ignore both headers too. That is a recorded follow-up, not behaviour
 
 **The atomicity is per host.** `_version_lock` orders threads within one process. What extends it
 across processes is the store's cross-process write lock, and only LocalFS overrides the base
-class's no-op one, with `flock`: advisory, per host, and no guarantee across hosts or over NFS. The
-Redis and Postgres stores inherit the no-op, as does `CachedDatasetStore` whatever its primary, so
-for them the check and the write are atomic within one process only. The service wires LocalFS
-alone today (`juniper_data/api/app.py`).
+class's no-op one, with `flock`: advisory, per host, and no guarantee across hosts or over NFS. Its
+lock files are a fixed set of sixteen stripes in `<storage_path>/locks/`, created with the store; a
+dataset locks stripe `sha256(id)` mod 16. The store opens the storage root and `locks/` once, when
+it opens, `locks/` without following a symlink, and keeps both descriptors -- it opens the root
+again only if its path comes to name another directory (checked at each lock, because everything
+else finds the root by path), and makes a root that is gone again; a stripe is opened
+THROUGH `locks/`'s descriptor, with `O_NOFOLLOW` and without `O_CREAT`. So a symlink planted at a
+stripe is refused, a `locks` swapped for a symlink after startup is never followed, and taking a
+lock needs no free inode. Anything at `locks` that is not a real directory -- a symlink, even one
+pointing inside the root, or a file -- stops the store from opening; the service used to start over
+a file there and answer every write with a 500. Creating the stripes is best effort, stripe by
+stripe: one that cannot be made does not stop the others, and a stripe missing then is created
+when first locked, once the directory is writable. A lock whose stripe cannot be opened or
+created -- on a volume already out of inodes when the store opened, `locks/` itself could not be
+made; and one run as another user, root say, leaves entries this one may not open -- is taken on the
+storage root instead, exclusively, which needs no inode; every stripe lock
+holds the root shared, so the two exclude each other. The root lock waits until nobody holds a
+stripe, so other processes writing without a pause can hold it off: a warning in the log says when
+`locks/` cannot be used, and the remedy is to fix its owner or the volume. The first form created a lock file per
+dataset id on first use and never removed it, so every write request naming an absent id left one behind,
+and `DELETE` needed a free inode before it could free anything -- on a volume out of inodes, deletes
+answered 500. The lock files an earlier version left directly in the root, `<dataset_id>.meta.json.lock`,
+are removed when the store opens. Two processes of different versions on one directory do not
+exclude each other: stop the old one first. Stripes cost something across processes: a second
+process on the directory, holding the lock of any dataset on a stripe, delays this process's lock
+takers on every dataset of that stripe, one in sixteen, until it lets go. `TestLockStripes` pins the
+stripes: absent ids leave no file; the delete paths work with no free inode (simulated), after an
+upgrade on a full volume too; a symlink planted at a stripe, before or after the store opens, is
+refused; a `locks` swapped after startup is not followed; a `locks` that is not a directory fails
+the store; an unwritable directory still opens; a stripe that cannot be made, or that the service may not open,
+is replaced by an exclusive lock on the root, which excludes every stripe lock; a `locks/` removed while the store
+runs is made again; the locks follow a storage root that is removed or replaced; and an earlier
+version's lock files are removed.
+The Redis and Postgres stores inherit the no-op, so for them the check and the write are
+atomic within one process only. **`CachedDatasetStore` is not covered at all**: a cache fill on an
+artifact miss, and `warm_cache`, write a primary snapshot into the cache without either lock, and
+`get_meta` reads the cache first. The service wires LocalFS alone today (`juniper_data/api/app.py`).
+
+**Known issue: expired-dataset cleanup decides expiry outside the locks,** on a metadata snapshot
+up to five seconds old, which another process's writes never refresh. A dataset deleted and
+re-created without a TTL after that snapshot was taken is still deleted. This predates the locks;
+closing it means re-reading the metadata and re-deciding expiry under them.
+
+**Known issue: a dataset with metadata but no artifact stays that way.** The window noted above --
+a removal between `update_meta`'s existence check and its rename -- leaves the metadata document
+without its `.npz`. Both the create route's existence check and `save_versioned`'s re-check read the
+metadata alone (`get_meta`), so a create of that id is answered as a cache hit and repairs nothing,
+while its artifact answers 404. Checking with `exists()`, which on LocalFS wants both files, would
+let a create replace it; that is not done here.
 
 **Why the artifact `ETag` is weak** (Overtoad ruling 2026-09-23, overturning the 2026-09-11 "strong"
 on its premise). The ruling assumed, with the API primer, that `checksum` hashes the served NPZ
@@ -1566,8 +1660,9 @@ bytes. It does not: it is `compute_checksum`'s SHA-256 over a canonical serializ
 `sha256(served bytes) != checksum`. Identical arrays re-serialized — another numpy or zlib, or
 another key order: `InMemoryDatasetStore` sorts keys where LocalFS, Redis and Postgres keep the
 generator's, so a `CachedDatasetStore` over an in-memory cache serves a hit and a miss as two byte
-sequences — keep one checksum. That is exactly "same content, possibly different bytes", the
-definition of a weak validator (RFC 9110 §8.8.1), so the tag is `W/"<checksum>"`. Revalidation is
+sequences — keep one checksum. RFC 9110 §8.8.1 names that case: "a validator is weak if it is
+shared by two or more representations of a given resource at the same time, unless those
+representations have identical representation data". So the tag is `W/"<checksum>"`. Revalidation is
 unaffected (`If-None-Match` compares weakly); `If-Match`, which compares strongly, can match the
 artifact only through `*`.
 
@@ -1586,12 +1681,23 @@ collides with APD-DATA-019's pushdown), plus a fallback for artifacts written be
 - Do not read `GET /{dataset_id}/access` as an access, or count it as one.
 - Do not evaluate a write precondition in the route. It has to run inside `update_tags`' lock, or
   it can pass and then lose the race it exists to prevent.
-- Do not add a route that edits or deletes a dataset without the store's two locks: go through
-  `update_tags` or `delete_under_lock`, or a conditional PATCH can lose the race to it. And do not
-  take `_version_lock` inside a store's own `delete` or `update_meta` -- it is not reentrant, and
-  the cached store calls those methods on the stores it wraps.
-- Do not `strip()` a precondition field to find `*`: `str.strip()` removes NBSP and NEL, which are
-  not OWS. Strip spaces and tabs only (`_OWS`).
+- Do not add a route that creates, edits or deletes a dataset without the store's two locks: go
+  through `save_versioned`, `update_tags` or `delete_under_lock`, or a conditional PATCH can lose
+  the race to it. And do not take `_version_lock` inside a store's own `save`, `delete` or
+  `update_meta` -- it is not reentrant, and the cached store calls those methods on the stores it
+  wraps. Take it before the file lock, never after: the reverse order deadlocks against
+  `record_access`.
+- Do not create a lock file per dataset id: the stripes exist so that no lock needs a new inode.
+  And do not open a stripe by path: open it through the held `locks/` descriptor, so a `locks`
+  swapped for a symlink is never followed.
+- Do not call `record_access` -- or anything else that takes the store's locks -- on the event loop,
+  or hand it to the loop's default executor. Hand it to the access recorder
+  (`record_access_later`): a writer can hold the locks for as long as it likes, and the loop must
+  not wait with it.
+- Do not do a create's expensive work under the locks: stage it (`stage_save`) and commit under
+  them.
+- Do not `strip()` a precondition field to find `*`: `str.strip()` removes every Unicode whitespace
+  character, and only spaces and tabs are OWS. Strip those only (`_OWS`).
 - Do not let `_ENTITY_TAG_LIST` match an element's whitespace two ways, as in
   `[ \t]*(?:tag)?[ \t]*`. An element with no tag can then split its whitespace between the two
   runs, and a failing match tries every split of every element: exponential time on the event
@@ -1603,12 +1709,13 @@ collides with APD-DATA-019's pushdown), plus a fallback for artifacts written be
 `@router.get` do not add it. Out of scope here.
 
 Non-vacuity: `util/ad-hoc/2026-09-22_verify_conditional_request_tests_are_not_vacuous.py` applies
-fifty-three mutations, one behaviour each, and requires the tests named for each to go red while a
-named control stays green. Every test in `test_conditional_requests.py` is named by an arm, 58 of
-its 69 as a test that must go red; its docstring lists the 11 named only as controls.
+eighty-nine mutations, one behaviour each, and requires the tests named for each to go red while
+a named control stays green. Every test in `test_conditional_requests.py` is named by an arm, 100 of
+its 111 as a test that must go red; its docstring lists the 11 named only as controls.
 `util/ad-hoc/2026-09-23_verify_entity_tag_list_regex_equivalence.py` checks that the linear grammar
 accepts exactly the language the backtracking one did, over an exhaustive sweep, a random one and a
-structured sweep of lists of up to twelve elements.
+structured sweep of lists of up to twelve elements, whitespace-only elements at every position
+among them.
 
 ---
 

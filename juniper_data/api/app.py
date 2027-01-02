@@ -1,5 +1,6 @@
 """FastAPI application factory and configuration."""
 
+import asyncio
 import functools
 import logging
 from collections.abc import AsyncGenerator
@@ -17,6 +18,7 @@ from starlette import status
 
 from juniper_data import __version__, provenance
 from juniper_data.storage import LocalFSDatasetStore
+from juniper_data.storage.base import StorageContainmentError
 
 from .constants import API_PREFIX
 from .middleware import RequestBodyLimitMiddleware, SecurityHeadersMiddleware, SecurityMiddleware
@@ -39,10 +41,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application lifespan handler for startup/shutdown."""
     settings: Settings = app.state.settings
     storage_path = Path(settings.storage_path)
-    store = LocalFSDatasetStore(storage_path)
-    datasets.set_store(store)
 
     configure_logging(settings.log_level, settings.log_format, "juniper-data")
+    # After logging is configured: opening the store can warn -- a lock directory it could not
+    # create -- and the warning must reach the log as a formatted record.
+    store = LocalFSDatasetStore(storage_path)
+    datasets.set_store(store)
     configure_sentry(settings.sentry_dsn, "juniper-data", __version__, send_pii=settings.sentry_send_pii, traces_sample_rate=settings.sentry_traces_sample_rate)
     if settings.metrics_enabled:
         set_build_info("juniper_data", __version__, git_sha=provenance.git_sha(), build_date=provenance.build_date())
@@ -76,6 +80,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
 
     logger.info("JuniperData API shutting down")
+    # Accesses already answered are recorded before the process exits.
+    await asyncio.to_thread(datasets.shutdown_access_recorder)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -232,6 +238,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # fault here was reported as a client error.
         if isinstance(exc, PydanticSerializationError):
             logging.getLogger("juniper_data").exception("Response serialization failed")
+            return JSONResponse(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                content={"detail": "Internal server error"},
+            )
+        # The same misattribution, from the store: a stored file of a well-formed id resolves
+        # outside the storage root, and the store refused to follow it. The request was fine;
+        # the storage directory is not. Logged by TYPE only -- the message names the
+        # caller-supplied id, and ERR-08 keeps caller strings out of log records.
+        if isinstance(exc, StorageContainmentError):
+            logging.getLogger("juniper_data").error("Storage fault: %s -- a stored file leads out of the storage root, or its lock directory is not a real directory", type(exc).__name__)
             return JSONResponse(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 content={"detail": "Internal server error"},

@@ -21,6 +21,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   juniper-logging would pick. It also sets `JUNIPER_DATA_LOG_DIR` to the checkout's `logs/`, which its sandbox can write, for
   a `.env` that asks for `custom`, and starts when `logs/` does not exist. Copy the unit again to get this.
 
+### Fixed
+
+- **`POST /v1/datasets` can no longer save inside a conditional `PATCH`'s window.** 0.17.0 made every
+  route that edits or deletes a dataset take `update_tags`' two locks, but a create did not:
+  `save_versioned` never took the cross-process file lock, and took `_version_lock` only for a named
+  dataset. So a create could land between a conditional `PATCH .../tags`' passed check and its write, and
+  the `PATCH` then wrote its stale copy over it. Two creates of one id also both saved, so the later one
+  replaced a create already answered `201`.
+  - `POST /v1/datasets` and batch-create now check again, under both locks, that the dataset is absent. A
+    create that finds it there writes nothing and answers with the stored dataset, as a cache hit does.
+  - **A create holds the locks only to commit.** On LocalFS it compresses and writes its artifact to a
+    temporary file first, outside the locks (`stage_save`). A store that stages nothing (every store but
+    LocalFS) saves whole under them.
+  - **Scope.** The guarantee holds across processes on one host with LocalFS, and within one process with
+    the Redis and Postgres stores. It does not hold for `CachedDatasetStore`, whose cache fills write
+    without either lock; the service wires LocalFS.
+  - **The cost.** `_version_lock` is process-global: a delete, each dataset of a batch-tags and a create's
+    commit each hold it, and every other lock taker in the process waits that long. For a named create that
+    includes the listing that allocates its version, which reads every dataset's metadata unless it is
+    cached.
+- **A read no longer stalls the service while a writer holds the store's lock.** Every
+  `GET /v1/datasets/{dataset_id}` and artifact download records an access, and `record_access` ran on the
+  event loop, waiting for `_version_lock` and the file lock. A named create held `_version_lock` for its
+  whole save, so a read during one stalled every request, `/v1/health` included, for seconds with a large
+  dataset. A read now hands its access to a thread of its own and answers without waiting.
+  - Reads of a dataset that arrive while its access is waiting are counted together, in one write.
+  - `GET /{dataset_id}/access` waits for the accesses already handed over, so it counts every read answered
+    before it. A recording that fails is logged by type only.
+- **LocalFS locks sixteen fixed stripes, `locks/{0..f}.lock`, not one file per dataset id.** The per-id
+  files were created on first use and never removed, so every write request naming an absent id left one
+  behind, and on a volume out of inodes `DELETE`, batch delete and expired-dataset cleanup answered `500`
+  for a dataset that had no lock file yet.
+  - Taking a lock needs no free inode. A lock whose stripe cannot be created or opened takes the
+    storage root itself, so a full volume can still be cleaned up after an upgrade, and `locks/` left by a
+    run as another user stops nothing.
+  - `locks/` and its stripes are opened without following a symlink. **Anything at `locks` that is not a
+    real directory stops the store from opening.**
+  - Two processes share a stripe for one dataset in sixteen, so a second process holding a stripe delays
+    this process's lock takers on that stripe until it lets go.
+  - **Upgrading: run one version against a storage directory at a time.** The per-id lock files an earlier
+    version left are removed when the store opens, and a process still running that version locks those
+    files, not the stripes, so the two do not exclude each other.
+- **A stored file that leads out of the storage root is a generic `500`, not the caller's `400`.** It is
+  logged by type only. `/filter` used to return the error's text, which names the dataset id, as its `400`
+  detail; it now decodes its cursor before calling the store, so no store error's text reaches a detail.
+  - Two routes answer the batch as usual: batch delete lists such an id in `not_found`, and batch-create
+    reports the item failed, still logging the error with its traceback.
+  - The artifact route still serves a dataset whose metadata file leads out of the root, without a
+    validator, and no longer records an access for it. The attempt failed on every download, and asyncio
+    logged a traceback carrying the dataset id.
+  - A metadata file that does not parse is still answered `400`: a known issue.
+
 ### Security
 
 - **`GET /v1/health/ready` no longer returns the storage path** (security audit finding SEC-F35). The route answers
