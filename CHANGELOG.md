@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   juniper-logging would pick. It also sets `JUNIPER_DATA_LOG_DIR` to the checkout's `logs/`, which its sandbox can write, for
   a `.env` that asks for `custom`, and starts when `logs/` does not exist. Copy the unit again to get this.
 
+### Fixed
+
+- **`scripts/juniper-data@.service`'s install steps create `data/`.** A new clone has none, the unit's `ReadWritePaths` names it, and
+  systemd then fails the start with status 226/NAMESPACE. Found by starting the unit under systemd 259 in a container; with
+  the directory there it runs and logs to `/var/log/juniper/juniper-data.log`.
+
 ### Security
 
 - **`GET /v1/health/ready` no longer returns the storage path** (security audit finding SEC-F35). The route answers

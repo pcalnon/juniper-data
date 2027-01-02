@@ -8,6 +8,8 @@
 #   # systemd opens the log file before it creates LogsDirectory, so without this
 #   # line the first start fails with status 209/STDOUT.
 #   sudo install -d -o alice -g alice -m 0750 /var/log/juniper
+#   # A new clone has no data/, and systemd will not start the unit without it (status 226/NAMESPACE).
+#   sudo -u alice mkdir -p /home/alice/Development/python/Juniper/juniper-data/data
 #   sudo cp scripts/juniper-data@.service /etc/systemd/system/
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now juniper-data@alice
